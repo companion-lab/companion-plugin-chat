@@ -7,7 +7,7 @@ import type {
   McpNativeCall,
 } from "../types";
 import type { ChatMessage } from "../protocol";
-import { fetchMcpTools, mcpSystemHint, toOpenAITools, execMcpCall } from "../tools";
+import { fetchMcpTools, mcpSystemHint, toOpenAITools, execMcpCall, isToolDisabled } from "../tools";
 import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
@@ -73,7 +73,9 @@ export class OpenAIProvider implements Provider {
     // unclear instruction; MCP tools only join when the request looks
     // tool-needy. The nudge gate below stays keyed to mcpArmed, or every
     // casual message would get "keep working" nudges.
-    const mcpTools = mcpArmed ? [...probeTools, askUserTool()] : [askUserTool()];
+    const mcpTools = (mcpArmed ? [...probeTools, askUserTool()] : [askUserTool()]).filter(
+      (t) => !isToolDisabled(t.qualified),
+    );
     if (!mcpArmed && probeTools.length)
       console.log("[mcp] idle for this message");
     const hint = mcpSystemHint(mcpTools);

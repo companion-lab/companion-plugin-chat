@@ -42,13 +42,39 @@ function frontendTools(): Map<string, FrontendTool> {
   return get ? get() : new Map();
 }
 
+// ── host-wide disabled tools ──
+// The host's tools-config.json marks tools hidden from the model (qualified
+// names `{pluginId}__{toolName}`; the settings UI toggles them through
+// plugin_set_tool_disabled). Refreshed on every fetchMcpTools — the list is
+// rebuilt fresh each turn anyway — and re-checked at dispatch time so a
+// stale in-turn call still gets rejected.
+
+let disabledTools = new Set<string>();
+
+/** True when the host has hidden this qualified tool from the model. */
+export function isToolDisabled(qualified: string): boolean {
+  return disabledTools.has(qualified);
+}
+
+async function refreshDisabledTools(): Promise<void> {
+  try {
+    const list = await tauriInvoke<string[]>("plugin_list_disabled_tools");
+    disabledTools = new Set(list);
+  } catch {
+    // Older host without the feature (non-Tauri run): nothing is disabled.
+    disabledTools = new Set();
+  }
+}
+
 export async function fetchMcpTools(): Promise<McpWireTool[]> {
   // Every tool arrives through the plugin paths: frontend-registered tools
   // from the registry, each plugin's Rust backend tools via
   // `plugin_list_tools` (the MCP plugin re-publishes its servers' tools as
   // backend tools named `{server}__{tool}`, so they qualify as
   // `mcp__{server}__{tool}`), and chat's own ask_user appended by the
-  // providers.
+  // providers. Disabled tools are dropped from the registry and backend
+  // loops below; ask_user is filtered by the providers via isToolDisabled.
+  await refreshDisabledTools();
   return fetchPluginTools();
 }
 
@@ -56,6 +82,7 @@ async function fetchPluginTools(): Promise<McpWireTool[]> {
   const out: McpWireTool[] = [];
   // Frontend-executed tools registered through ctx.tools.register.
   for (const [qualified, tool] of frontendTools()) {
+    if (disabledTools.has(qualified)) continue;
     const serverId = qualified.slice(0, qualified.indexOf("__"));
     out.push({
       server_id: serverId,
@@ -73,6 +100,7 @@ async function fetchPluginTools(): Promise<McpWireTool[]> {
       // A plugin offering the same name front and back: the frontend
       // registration wins (execMcpCall routes it there first).
       if (out.some((x) => x.qualified === qualified)) continue;
+      if (disabledTools.has(qualified)) continue;
       out.push({
         server_id: t.pluginId,
         name: t.name,
@@ -219,6 +247,10 @@ export async function execMcpCall(
   // ask_user never reaches a backend: it asks the user in the webview
   // and their answer becomes the tool result.
   if (tool === ASK_USER_QUALIFIED) return execAskUser(args, signal);
+  // A disabled tool vanished from the model's list, but a stale call from
+  // the same turn can still land here — reject it (the backend path is
+  // additionally guarded host-side in plugin_call).
+  if (isToolDisabled(tool)) return `error: tool ${tool} is disabled`;
   const split = pluginQualified(tool);
   if (!split) return `unknown tool "${tool}"`;
   return execPluginTool(tool, split.serverId, split.tool, args, signal);

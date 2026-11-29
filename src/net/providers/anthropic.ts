@@ -12,6 +12,7 @@ import {
   mcpSystemHint,
   toAnthropicTools,
   execMcpCall,
+  isToolDisabled,
 } from "../tools";
 import { askUserTool } from "../ask-user";
 import {
@@ -61,7 +62,9 @@ export class AnthropicProvider implements Provider {
     // ask_user rides along on every message so unclear instructions can be
     // clarified; the nudge gate below stays keyed to mcpArmed so casual
     // chat never gets "keep working" nudges.
-    const mcpTools = mcpArmed ? [...probeTools, askUserTool()] : [askUserTool()];
+    const mcpTools = (mcpArmed ? [...probeTools, askUserTool()] : [askUserTool()]).filter(
+      (t) => !isToolDisabled(t.qualified),
+    );
     if (!mcpArmed && probeTools.length)
       console.log("[mcp] idle for this message");
     const hint = mcpSystemHint(mcpTools);
