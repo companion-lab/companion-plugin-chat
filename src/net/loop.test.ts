@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { dropDuplicateAlarms, keywordFallback } from "./loop";
+import {
+  askUserAnswer,
+  dropDuplicateAlarms,
+  keywordFallback,
+  lastUserText,
+  looksLikeQuestion,
+  MCP_MAX_TEXT_STEPS,
+} from "./loop";
+import { ASK_USER_QUALIFIED } from "./ask-user";
 import type { McpWireTool } from "./types";
 
 // parseClock / parseWeekdays are private in loop.ts; the tests reach them
@@ -12,6 +20,14 @@ const alarm: McpWireTool = {
   name: "alarm_create",
   qualified: "builtin__alarm_create",
   description: "create an alarm",
+  schema: {},
+};
+
+const ask: McpWireTool = {
+  server_id: "builtin",
+  name: "ask_user",
+  qualified: ASK_USER_QUALIFIED,
+  description: "ask the user a clarifying question",
   schema: {},
 };
 
@@ -352,4 +368,274 @@ describe("alarm/calendar dedupe (canonical keys via the parsers)", () => {
     const calls = [alarmCall({ in_minutes: 10 }), alarmCall({ in_minutes: 10 })];
     expect(dropDuplicateAlarms(calls, [])).toEqual([calls[0]]);
   });
+});
+
+describe("no-time alarm requests route through ask_user", () => {
+  const asked: Array<{ qualified: string; args: unknown }> = [
+    { qualified: ASK_USER_QUALIFIED, args: { question: "What time?" } },
+  ];
+
+  it("asks instead of nudging forever when no time is given", () => {
+    // The screenshot loop: "set me an alarm" matched the alarm intent but
+    // parseClock found nothing, so the branch fell through, taskLooksComplete
+    // kept the loop nudging, and the same question re-streamed each step.
+    expect(keywordFallback("set me an alarm", [alarm, ask], [])).toEqual({
+      qualified: ASK_USER_QUALIFIED,
+      args: {
+        question: "What time would you like the alarm to go off?",
+        options: ["In 10 minutes", "In 30 minutes", "In 1 hour"],
+      },
+    });
+    expect(keywordFallback("remind me to stretch", [alarm, ask], [])).toMatchObject({
+      qualified: ASK_USER_QUALIFIED,
+    });
+  });
+
+  it("stops asking once the canned time question ran unanswered", () => {
+    // A skipped/timeout answer to the time question must not re-fire it;
+    // the nudge cap ends the turn instead.
+    const spent = [
+      {
+        qualified: ASK_USER_QUALIFIED,
+        args: { question: "What time would you like the alarm to go off?" },
+      },
+    ];
+    expect(keywordFallback("set me an alarm", [alarm, ask], spent)).toBeNull();
+    // ...and an unparseable answer to it is not retried either.
+    expect(keywordFallback("set me an alarm", [alarm, ask], spent, "yes please")).toBeNull();
+  });
+
+  it("creates the alarm from a collected answer", () => {
+    // The model confirmed in text instead of calling alarm_create with the
+    // answer — the fallback must pass it on, or the loop ends having set
+    // nothing while claiming otherwise.
+    expect(
+      keywordFallback("set me an alarm", [alarm, ask], asked, "7am"),
+    ).toMatchObject({ qualified: "builtin__alarm_create", args: { hour: 7, minute: 0 } });
+    expect(
+      keywordFallback("remind me to stretch", [alarm, ask], asked, "in 10 minutes"),
+    ).toMatchObject({ args: { in_minutes: 10 } });
+  });
+
+  it("keeps the request's day words when creating from an answer", () => {
+    expect(
+      keywordFallback("alarm on monday", [alarm, ask], asked, "7:30am"),
+    ).toMatchObject({
+      args: { hour: 7, minute: 30, weekdays: ["Mon"] },
+    });
+    // A relative answer carries no weekdays/loop modifiers.
+    expect(
+      keywordFallback("set an alarm that keeps ringing", [alarm, ask], asked, "in 5 minutes"),
+    ).toEqual({
+      qualified: "builtin__alarm_create",
+      args: { in_minutes: 5, message: "set an alarm that keeps ringing" },
+    });
+  });
+
+  it("stays out when no ask tool is offered", () => {
+    expect(keywordFallback("set me an alarm", [alarm], [])).toBeNull();
+  });
+
+  it("completes the alarm end-to-end through the real result format", () => {
+    // The regression: toolResultMessage pins the goal BEFORE the
+    // [tool … result] marker, so a startsWith-based extractor read every
+    // answered question as skipped — the fallback never saw "10pm", the
+    // loop nudged, and the model re-asked until the cap ended the turn
+    // with the alarm never set.
+    const result =
+      'Original user goal (still pending until ALL steps done): set me an alarm\n[tool builtin__ask_user result]\nThe user answered: "10pm". Use this answer now to complete the original request — call the tool that needs it. Do not ask the same question again.\nDecide the NEXT tool call now, or reply with the final text only if every requested action is complete.';
+    const convo = [
+      { role: "user", content: "set me an alarm" },
+      { role: "assistant", content: "What time would you like the alarm to go off?" },
+      { role: "user", content: result },
+    ];
+    const answer = askUserAnswer(convo);
+    expect(answer).toBe("10pm");
+    expect(
+      keywordFallback(lastUserText(convo), [alarm, ask], asked, answer),
+    ).toEqual({
+      qualified: "builtin__alarm_create",
+      args: { hour: 22, minute: 0, message: "set me an alarm" },
+    });
+  });
+
+  it("leaves clock-parseable requests untouched", () => {
+    expect(keywordFallback("set an alarm at 7am", [alarm, ask], [])).toMatchObject({
+      qualified: "builtin__alarm_create",
+      args: { hour: 7 },
+    });
+  });
+});
+
+describe("one question at a time (model question vs the time card)", () => {
+  const MODEL_Q = "What would you like the alarm to say?";
+  const TIME_Q = "What time would you like the alarm to go off?";
+  const askedModelQ: Array<{ qualified: string; args: unknown }> = [
+    { qualified: ASK_USER_QUALIFIED, args: { question: MODEL_Q, silent: true } },
+  ];
+  const spentTimeQ: Array<{ qualified: string; args: unknown }> = [
+    { qualified: ASK_USER_QUALIFIED, args: { question: TIME_Q } },
+  ];
+
+  it("routes the model's own question through the card, silently", () => {
+    // The double-ask screenshot: the model asked "what should the alarm
+    // say?" in text while the fallback fired the time card on top. The
+    // card now carries the model's question (silent — it was just spoken).
+    expect(keywordFallback("set an alarm", [alarm, ask], [], "", MODEL_Q)).toEqual({
+      qualified: ASK_USER_QUALIFIED,
+      args: { question: MODEL_Q, silent: true },
+    });
+  });
+
+  it("asks the canned time question when the model reply is prose", () => {
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], [], "", "Sure, one moment."),
+    ).toEqual({
+      qualified: ASK_USER_QUALIFIED,
+      args: {
+        question: TIME_Q,
+        options: ["In 10 minutes", "In 30 minutes", "In 1 hour"],
+      },
+    });
+  });
+
+  it("spends the canned question when the model repeats its question", () => {
+    // The model re-asking the same question must not loop the same card —
+    // the fallback moves on to the canned time question instead.
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], askedModelQ, "wake up", MODEL_Q),
+    ).toEqual({
+      qualified: ASK_USER_QUALIFIED,
+      args: {
+        question: TIME_Q,
+        options: ["In 10 minutes", "In 30 minutes", "In 1 hour"],
+      },
+    });
+  });
+
+  it("creates the alarm straight from a tapped option", () => {
+    // The quick-pick options must parse through alarmTimeArgs so a tap
+    // sets the alarm without another model round-trip.
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], askedModelQ, "In 30 minutes"),
+    ).toEqual({
+      qualified: "builtin__alarm_create",
+      args: { in_minutes: 30, message: "set an alarm" },
+    });
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], askedModelQ, "In 1 hour"),
+    ).toMatchObject({ args: { in_minutes: 60 } });
+  });
+
+  it("accepts a fresh model question after a different earlier ask", () => {
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], askedModelQ, "wake up", "And what should it say when it rings?"),
+    ).toEqual({
+      qualified: ASK_USER_QUALIFIED,
+      args: { question: "And what should it say when it rings?", silent: true },
+    });
+  });
+
+  it("stops asking once the canned time question ran unanswered", () => {
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], spentTimeQ, "morning", "What label?"),
+    ).toBeNull();
+  });
+
+  it("never exceeds two cards per turn", () => {
+    const twoAsks = [
+      ...askedModelQ,
+      { qualified: ASK_USER_QUALIFIED, args: { question: "What label?" } },
+    ];
+    expect(
+      keywordFallback("set an alarm", [alarm, ask], twoAsks, "nothing", "Another question?"),
+    ).toBeNull();
+  });
+});
+
+describe("looksLikeQuestion", () => {
+  it("matches short question-shaped replies", () => {
+    expect(looksLikeQuestion("What would you like the alarm to say?")).toBe(true);
+    expect(looksLikeQuestion("  should it ring at 7?  ")).toBe(true);
+  });
+
+  it("leaves prose and long replies alone", () => {
+    expect(looksLikeQuestion("Setting the alarm now.")).toBe(false);
+    expect(looksLikeQuestion("")).toBe(false);
+    expect(looksLikeQuestion(`Why ${"x".repeat(200)}?`)).toBe(false);
+  });
+});
+
+describe("lastUserText targets the current request", () => {
+  const nudge =
+    "Original user goal (still pending until ALL steps done): set me an alarm\n[tool none result]\nNo tool was called.\nDecide the NEXT tool call now, or reply with the final text only if every requested action is complete. Keep working: call the next MCP tool now.";
+
+  it("scans past tool results and nudges to the newest real user text", () => {
+    // Forward scanning returned the session's OLDEST user message once
+    // history rode in the wire, aiming the fallback at a request from
+    // turns ago.
+    const convo = [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "Hi!" },
+      { role: "user", content: "set me an alarm" },
+      { role: "assistant", content: "" },
+      { role: "user", content: nudge },
+    ];
+    expect(lastUserText(convo)).toBe("set me an alarm");
+  });
+
+  it("reads gemini-style parts and openai-style block content", () => {
+    expect(lastUserText([{ role: "user", parts: [{ text: "set an alarm" }] }])).toBe(
+      "set an alarm",
+    );
+    expect(
+      lastUserText([
+        { role: "user", content: [{ type: "text", text: "remind me at 6" }] },
+      ]),
+    ).toBe("remind me at 6");
+  });
+
+  it("falls back to the pinned goal when only tool results remain", () => {
+    expect(lastUserText([{ role: "user", content: "[tool x__y result]\nstuff" }])).toBe("");
+  });
+});
+
+describe("askUserAnswer extraction", () => {
+  const answered =
+    '[tool builtin__ask_user result]\nThe user answered: "7am"\nDecide the NEXT tool call now, or reply with the final text only if every requested action is complete.';
+  const skipped =
+    "[tool builtin__ask_user result]\nThe user did not answer (skipped, timed out, or the request was cancelled). Do not call ask_user again for this task; continue with a reasonable assumption or say what information is missing in your final reply.\nDecide the NEXT tool call now, or reply with the final text only if every requested action is complete.";
+
+  it("reads the newest ask_user result, openai tool-role shape", () => {
+    const convo = [
+      { role: "user", content: "set me an alarm" },
+      { role: "tool", content: answered },
+    ];
+    expect(askUserAnswer(convo)).toBe("7am");
+  });
+
+  it("returns '' for a skipped question instead of an older turn's answer", () => {
+    const convo = [
+      { role: "user", content: answered },
+      { role: "user", content: "set another alarm" },
+      { role: "user", content: skipped },
+    ];
+    expect(askUserAnswer(convo)).toBe("");
+  });
+
+  it("reads anthropic blocks and gemini parts", () => {
+    expect(
+      askUserAnswer([{ role: "user", content: [{ type: "text", text: answered }] }]),
+    ).toBe("7am");
+    expect(askUserAnswer([{ role: "user", parts: [{ text: answered }] }])).toBe("7am");
+  });
+
+  it("returns '' when ask_user never ran", () => {
+    expect(askUserAnswer([{ role: "user", content: "set me an alarm" }])).toBe("");
+  });
+});
+
+it("MCP_MAX_TEXT_STEPS bounds the nudge loop", () => {
+  expect(MCP_MAX_TEXT_STEPS).toBeGreaterThan(0);
+  expect(Number.isFinite(MCP_MAX_TEXT_STEPS)).toBe(true);
 });

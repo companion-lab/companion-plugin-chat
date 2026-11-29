@@ -4,8 +4,17 @@
 
 import type { ChatMessage } from "./protocol";
 import type { McpWireTool } from "./types";
+import { ASK_USER_QUALIFIED } from "./ask-user";
 
 export const MCP_MAX_STEPS = Number.POSITIVE_INFINITY;
+
+// Consecutive text-only steps with the task still incomplete that get a
+// "call the next tool" nudge; after the last one the providers accept the
+// model's text as the final reply instead. Without the cap, a goal whose
+// missing piece no available tool can supply (an alarm with no time and no
+// answer) nudges forever, re-streaming the same reply into the bubble each
+// step. The counter resets on every tool call that actually runs.
+export const MCP_MAX_TEXT_STEPS = 3;
 
 // Alarm tool schemas live in the backend builtin MCP server (mcp.rs); the
 // model receives them through the normal listTools() flow. Only the
@@ -64,8 +73,73 @@ function parseClock(input: unknown): { hour: number; minute: number } | null {
   return { hour: Math.min(23, hour), minute: Math.min(59, minute) };
 }
 
-// Pending-goal tracking: the original user request stays pinned in every
-// tool-result message so small models don't lose the plot mid-loop.
+// Time fields for alarm_create out of a phrase: "in 10 minutes" ->
+// {in_minutes: 10}, "7am" -> {hour: 7, minute: 0}. Null when the phrase
+// carries no usable time. Shared by the request text and a collected
+// ask_user answer (net/ask-user.ts) so both parse times the same way.
+function alarmTimeArgs(text: string): Record<string, unknown> | null {
+  const rel =
+    /in\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)/i.exec(
+      text,
+    );
+  if (rel) {
+    let mins = parseFloat(rel[1]);
+    if (/hour|hr/i.test(rel[2])) mins *= 60;
+    else if (/sec/i.test(rel[2])) mins /= 60;
+    if (Number.isFinite(mins) && mins > 0) return { in_minutes: mins };
+  }
+  const clock = parseClock(text);
+  if (clock) return { hour: clock.hour, minute: clock.minute };
+  return null;
+}
+
+// Adds the request's weekday/loop modifiers onto parsed clock args (the
+// relative-time branch has neither — "in 10 minutes" repeats nothing).
+// Mutates args.
+function withAlarmModifiers(args: Record<string, unknown>, text: string): void {
+  args.weekdays = parseWeekdays(text);
+  const dayNames = DAY_NAMES.filter(
+    (_, d) => (Number(args.weekdays) & (1 << d)) !== 0,
+  );
+  if (dayNames.length) args.weekdays = dayNames;
+  else delete args.weekdays;
+  if (/\bloop\b|keep ringing|until i stop/i.test(text)) args.loop_sound = true;
+}
+
+// The canned fallback question for alarm requests with no fire time. It
+// fires at most once per turn; after its answer also fails to yield a time
+// the alarm branch gives up and the nudge cap ends the turn.
+const ASK_TIME_QUESTION = "What time would you like the alarm to go off?";
+
+// Questions the fallback already asked this turn, from the ask_user calls
+// in callsSoFar. Guards against the same question twice, the canned time
+// question twice, and card pile-ups.
+function askedQuestions(
+  callsSoFar: Array<{ qualified: string; args: unknown }>,
+): string[] {
+  return callsSoFar
+    .filter((c) => c.qualified === ASK_USER_QUALIFIED)
+    .map((c) =>
+      typeof (c.args as { question?: unknown } | null)?.question === "string"
+        ? ((c.args as { question: string }).question as string)
+        : "",
+    )
+    .filter(Boolean);
+}
+
+// A model reply that is itself a clarifying question ("What would you like
+// the alarm to say?"). Only short question-mark endings count — prose that
+// merely contains a question stays prose.
+export function looksLikeQuestion(text: string): boolean {
+  const t = text.trim();
+  return t.length > 0 && t.length <= 140 && /\?$/.test(t);
+}
+
+// Pending-goal tracking: the turn's request (the providers capture it with
+// lastUserText before the loop) stays pinned in every tool-result message
+// so small models don't lose the plot mid-loop. originalGoal itself is the
+// last-resort scan for a first user message when the wire holds no shaped
+// request (only tool results / nudges).
 export function originalGoal(
   convo: Array<{ role?: unknown; content?: unknown }>,
 ): string {
@@ -291,11 +365,18 @@ function calendarTitle(text: string, m: RegExpExecArray): string {
 // Fallback for models that acknowledge tools but answer in text anyway
 // (common with small local models). Runs on EVERY step, not just step 0,
 // and skips actions already attempted so the loop keeps moving forward.
+// `askAnswer` is the user's reply to this turn's ask_user question (see
+// askUserAnswer below): the no-time alarm branch creates the alarm from it
+// instead of re-asking. `modelReply` is the model's own step text: when it
+// is itself a clarifying question, the alarm branch routes it through the
+// ask_user card instead of firing a second question on top of it.
 // Exported for the self-test.
 export function keywordFallback(
   userText: string,
   tools: McpWireTool[],
   callsSoFar: Array<{ qualified: string; args: unknown }>,
+  askAnswer = "",
+  modelReply = "",
 ): { qualified: string; args: unknown } | null {
   const text = userText;
   const usedArgs = JSON.stringify(callsSoFar.map((c) => c.args ?? {}));
@@ -320,34 +401,62 @@ export function keywordFallback(
     // message is required upstream; fall back to the request text so the
     // avatar always has something to say.
     const message = text.trim().slice(0, 200) || "Alarm";
-    const rel =
-      /in\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)/i.exec(
-        text,
-      );
-    if (rel) {
-      let mins = parseFloat(rel[1]);
-      if (/hour|hr/i.test(rel[2])) mins *= 60;
-      else if (/sec/i.test(rel[2])) mins /= 60;
-      if (Number.isFinite(mins) && mins > 0) {
-        return { qualified: alarmCreate.qualified, args: { in_minutes: mins, message } };
-      }
-    }
-    const clock = parseClock(text);
-    if (clock) {
-      const args: Record<string, unknown> = {
-        hour: clock.hour,
-        minute: clock.minute,
-        weekdays: parseWeekdays(text),
-        message,
-      };
-      const dayNames = DAY_NAMES.filter(
-        (_, d) => (Number(args.weekdays) & (1 << d)) !== 0,
-      );
-      if (dayNames.length) args.weekdays = dayNames;
-      else delete args.weekdays;
-      if (/\bloop\b|keep ringing|until i stop/i.test(text))
-        args.loop_sound = true;
+    const timeArgs = alarmTimeArgs(text);
+    if (timeArgs) {
+      const args: Record<string, unknown> = { ...timeArgs, message };
+      if ("hour" in args) withAlarmModifiers(args, text);
       return { qualified: alarmCreate.qualified, args };
+    }
+    // No time anywhere in the request ("set me an alarm"). A model that
+    // answers in text will not call ask_user on its own, and
+    // taskLooksComplete keeps demanding an alarm call none can satisfy
+    // without a time — the repeated-question nudge loop. Two deterministic
+    // outs before giving up: create from an ask_user answer already
+    // collected this turn (the model confirmed in text instead of passing
+    // it on), or collect one by asking. The canned time question fires at
+    // most once; after its answer also fails to yield a time the branch
+    // falls through and the nudge cap (MCP_MAX_TEXT_STEPS) ends the turn.
+    const answered = askAnswer.trim() ? alarmTimeArgs(askAnswer) : null;
+    if (answered) {
+      const args: Record<string, unknown> = { ...answered, message };
+      if ("hour" in args) withAlarmModifiers(args, text);
+      return { qualified: alarmCreate.qualified, args };
+    }
+    const ask = tools.find((t) => t.qualified === ASK_USER_QUALIFIED);
+    if (ask) {
+      // One question at a time. The model's own reply is often a clarifying
+      // question already (it saw alarm_create's required `message` field and
+      // asked what the alarm should say) — firing the canned time question
+      // on top asked two things at once. Route the model's novel question
+      // through the card instead (silent: it was just spoken), and only ask
+      // the canned time question when there is no model question to spend.
+      // Never repeat a question, never exceed two cards per turn, and after
+      // the canned one has run unanswered, stop asking entirely.
+      const prev = askedQuestions(callsSoFar);
+      const cannedAsked = prev.includes(ASK_TIME_QUESTION);
+      if (prev.length < 2 && !cannedAsked) {
+        const candidate = modelReply.trim().slice(0, 200);
+        const modelQuestion =
+          looksLikeQuestion(modelReply) && !prev.includes(candidate)
+            ? candidate
+            : null;
+        console.log(
+          `[mcp] keyword fallback: alarm request without a time, asking the user${modelQuestion ? " (the model's own question)" : ""}`,
+        );
+        return {
+          qualified: ask.qualified,
+          args: modelQuestion
+            ? { question: modelQuestion, silent: true }
+            : {
+                question: ASK_TIME_QUESTION,
+                // Quick picks must parse through alarmTimeArgs so a tap
+                // creates the alarm without another model round-trip.
+                // Relative durations fit any time of day; clock presets
+                // ("7:00 AM") would only fit mornings.
+                options: ["In 10 minutes", "In 30 minutes", "In 1 hour"],
+              },
+        };
+      }
     }
   }
 
@@ -484,15 +593,84 @@ export function keywordFallback(
   return null;
 }
 
+// Text a wire message carries, in whichever provider shape it arrives:
+// OpenAI/Anthropic `content` (string or block array), Gemini `parts`.
+function wireMessageText(m: { content?: unknown; parts?: unknown }): string {
+  const join = (arr: unknown[]): string =>
+    arr
+      .map((p) =>
+        p && typeof p === "object"
+          ? String((p as { text?: unknown }).text ?? "")
+          : "",
+      )
+      .filter(Boolean)
+      .join("\n");
+  if (typeof m.content === "string") return m.content;
+  if (Array.isArray(m.content)) return join(m.content);
+  if (Array.isArray(m.parts)) return join(m.parts);
+  return "";
+}
+
+// The request text the keyword fallback parses: the newest user message
+// that is neither a tool result nor a loop-injected nudge. Both are pushed
+// as user messages during the loop (toolResultMessage output), so they are
+// skipped by their prefixes. Scanning forward — the pre-loop originalGoal —
+// would return the session's OLDEST request once history rides in the wire
+// (buildWire sends up to 30 turns), aiming the fallback and its intent
+// matching at a request from turns ago.
 export function lastUserText(
-  convo: Array<{ role?: unknown; content?: unknown }>,
+  convo: Array<{ role?: unknown; content?: unknown; parts?: unknown }>,
 ): string {
-  // Original request text (skip [tool ...] result messages).
-  const goal = originalGoal(convo);
-  if (goal) return goal;
   for (let i = convo.length - 1; i >= 0; i--) {
-    const m = convo[i] as { role?: string; content?: unknown };
-    if (m?.role === "user" && typeof m.content === "string") return m.content;
+    const m = convo[i] as {
+      role?: unknown;
+      content?: unknown;
+      parts?: unknown;
+    };
+    if (m?.role !== "user") continue;
+    const text = wireMessageText(m);
+    if (
+      !text ||
+      text.startsWith("[tool ") ||
+      text.startsWith("Original user goal")
+    )
+      continue;
+    return text;
+  }
+  // No shaped request in the wire (only tool results/nudges): fall back to
+  // the pinned goal.
+  return originalGoal(convo);
+}
+
+// The user's answer to the turn's ask_user question, from the most recent
+// "[tool builtin__ask_user result]" message in the wire. The marker sits
+// AFTER toolResultMessage's pinned-goal prefix ("Original user goal
+// (still pending …): …\n[tool … result]"), so it is located with indexOf,
+// not startsWith — a startsWith check made every answered question look
+// skipped and deadlocked the answer-parse path. The scan stops at the
+// first ask_user result from the end, so a skipped question this turn
+// never falls back to an older turn's answer. Results ride in whichever
+// role the provider gives tool output (OpenAI native results use role
+// "tool"; fallback-injected results are user messages). "" when ask_user
+// hasn't run yet or the user didn't answer.
+export function askUserAnswer(
+  convo: Array<{ role?: unknown; content?: unknown; parts?: unknown }>,
+): string {
+  const marker = `[tool ${ASK_USER_QUALIFIED} result]`;
+  for (let i = convo.length - 1; i >= 0; i--) {
+    const m = convo[i] as {
+      role?: unknown;
+      content?: unknown;
+      parts?: unknown;
+    };
+    if (m?.role !== "user" && m?.role !== "tool") continue;
+    const text = wireMessageText(m);
+    const at = text.indexOf(marker);
+    if (at === -1) continue;
+    const match = /The user answered: "((?:\\.|[^"\\])*)"/.exec(
+      text.slice(at),
+    );
+    return match ? match[1] : "";
   }
   return "";
 }

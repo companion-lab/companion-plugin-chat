@@ -11,13 +11,14 @@ import { fetchMcpTools, mcpSystemHint, toOpenAITools, execMcpCall, isToolDisable
 import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
+  MCP_MAX_TEXT_STEPS,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
   taskLooksComplete,
-  originalGoal,
   toolResultMessage,
   lastUserText,
+  askUserAnswer,
 } from "../loop";
 import {
   buildMessages,
@@ -98,8 +99,14 @@ export class OpenAIProvider implements Provider {
       convo[0] = { role: "system", content: `${msgText(convo[0])}${hint}` };
     }
 
-    const goal = originalGoal(convo);
+    // The turn's request: the newest real user message, not the session's
+    // oldest one (the wire carries up to 30 turns of history — see
+    // lastUserText). Feeds the tool-result pinning and taskLooksComplete.
+    const goal = lastUserText(convo);
     const callsSoFar: Array<{ qualified: string; args: unknown }> = [];
+    // Consecutive text-only steps nudged without progress (see
+    // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
+    let textOnlySteps = 0;
     // Context-fill detection (net/compact.ts): the last request is the
     // largest (the tool loop only appends), so its input tokens are the
     // number that matters. Kept across steps, reported on the final result.
@@ -329,6 +336,8 @@ export class OpenAIProvider implements Provider {
             lastUserText(convo),
             mcpTools,
             callsSoFar,
+            askUserAnswer(convo),
+            content || "",
           );
           const fb = fbRaw && dropDuplicateAlarms([fbRaw], callsSoFar)[0];
           if (fb) {
@@ -336,6 +345,7 @@ export class OpenAIProvider implements Provider {
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
             callsSoFar.push(fb);
+            textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
             convo.push({ role: "assistant", content: content || "" });
             convo.push({
@@ -346,16 +356,26 @@ export class OpenAIProvider implements Provider {
           }
           // Task still has unattempted steps but the model went silent:
           // don't accept a plain reply yet, nudge it to keep calling.
+          // Capped: a goal no available tool can complete (missing detail
+          // nobody asks about) would otherwise nudge forever, re-streaming
+          // the same text into the bubble each step.
           if (!taskLooksComplete(goal, callsSoFar)) {
-            console.log(
-              `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
-            );
-            convo.push({ role: "assistant", content: content || "" });
-            convo.push({
-              role: "user",
-              content: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
-            });
-            continue;
+            if (textOnlySteps >= MCP_MAX_TEXT_STEPS) {
+              console.log(
+                `[mcp] step ${step + 1}: nudge cap reached, accepting the text reply`,
+              );
+            } else {
+              textOnlySteps++;
+              console.log(
+                `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
+              );
+              convo.push({ role: "assistant", content: content || "" });
+              convo.push({
+                role: "user",
+                content: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
+              });
+              continue;
+            }
           }
         }
         console.log(`[mcp] step ${step + 1}: no tool call, replying direct`);
@@ -381,6 +401,9 @@ export class OpenAIProvider implements Provider {
         });
         continue;
       }
+      // Progress: real calls are about to run, so the text-only nudge
+      // counter starts over.
+      textOnlySteps = 0;
       for (const c of calls) {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
         callsSoFar.push({ qualified: c.qualified, args: c.args });

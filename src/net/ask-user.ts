@@ -8,7 +8,14 @@ import type { McpWireTool } from "./types";
 
 export const ASK_USER_QUALIFIED = "builtin__ask_user";
 
-export type AskUserRequest = { question: string; options?: string[] };
+export type AskUserRequest = {
+  question: string;
+  options?: string[];
+  // The model already spoke this question in its streamed reply (the
+  // fallback routes the model's own question through the card) — the card
+  // shows it but must not speak it a second time.
+  silent?: boolean;
+};
 export type AskUserHandler = (req: AskUserRequest) => Promise<string>;
 
 let handler: AskUserHandler | null = null;
@@ -60,6 +67,7 @@ function questionFrom(args: unknown): AskUserRequest | null {
   return {
     question: a.question.trim().slice(0, 500),
     options: options?.length ? options : undefined,
+    ...(a.silent === true ? { silent: true } : {}),
   };
 }
 
@@ -112,5 +120,5 @@ export async function execAskUser(
   if (!text) {
     return "The user did not answer (skipped, timed out, or the request was cancelled). Do not call ask_user again for this task; continue with a reasonable assumption or say what information is missing in your final reply.";
   }
-  return `The user answered: "${text.slice(0, 500)}"`;
+  return `The user answered: "${text.slice(0, 500)}". Use this answer now to complete the original request — call the tool that needs it. Do not ask the same question again.`;
 }

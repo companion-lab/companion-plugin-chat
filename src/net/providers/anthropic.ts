@@ -17,13 +17,14 @@ import {
 import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
+  MCP_MAX_TEXT_STEPS,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
   taskLooksComplete,
-  originalGoal,
   toolResultMessage,
   lastUserText,
+  askUserAnswer,
 } from "../loop";
 import {
   buildMessages,
@@ -102,8 +103,14 @@ export class AnthropicProvider implements Provider {
             }
           : { role: m.role, content: msgText(m) },
       );
-    const goal = originalGoal(convo);
+    // The turn's request: the newest real user message, not the session's
+    // oldest one (the wire carries up to 30 turns of history — see
+    // lastUserText). Feeds the tool-result pinning and taskLooksComplete.
+    const goal = lastUserText(convo);
     const callsSoFar: Array<{ qualified: string; args: unknown }> = [];
+    // Consecutive text-only steps nudged without progress (see
+    // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
+    let textOnlySteps = 0;
     // Context-fill detection (net/compact.ts): see openai.ts. Anthropic puts
     // input tokens on message_start and cumulative output tokens on
     // message_delta.
@@ -264,10 +271,21 @@ export class AnthropicProvider implements Provider {
         })();
       if (!mcpCalls.length || step === MCP_MAX_STEPS) {
         if (!mcpCalls.length && step < MCP_MAX_STEPS && mcpArmed) {
+          // The model's step text (plain text blocks + the reply shape's
+          // text) — the fallback checks whether it was itself a question.
+          const stepText =
+            ordered
+              .filter((b) => b.kind === "text" && b.text)
+              .map((b) => b.text)
+              .join("\n") ||
+            replyText ||
+            avatarJson;
           const fbRaw = keywordFallback(
             lastUserText(convo),
             mcpTools,
             callsSoFar,
+            askUserAnswer(convo),
+            stepText,
           );
           const fb = fbRaw && dropDuplicateAlarms([fbRaw], callsSoFar)[0];
           if (fb) {
@@ -275,6 +293,7 @@ export class AnthropicProvider implements Provider {
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
             callsSoFar.push(fb);
+            textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
             convo.push({
               role: "assistant",
@@ -286,19 +305,29 @@ export class AnthropicProvider implements Provider {
             });
             continue;
           }
+          // Capped: a goal no available tool can complete (missing detail
+          // nobody asks about) would otherwise nudge forever, re-streaming
+          // the same text into the bubble each step.
           if (!taskLooksComplete(goal, callsSoFar)) {
-            console.log(
-              `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
-            );
-            convo.push({
-              role: "assistant",
-              content: replyText || avatarJson,
-            });
-            convo.push({
-              role: "user",
-              content: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
-            });
-            continue;
+            if (textOnlySteps >= MCP_MAX_TEXT_STEPS) {
+              console.log(
+                `[mcp] step ${step + 1}: nudge cap reached, accepting the text reply`,
+              );
+            } else {
+              textOnlySteps++;
+              console.log(
+                `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
+              );
+              convo.push({
+                role: "assistant",
+                content: replyText || avatarJson,
+              });
+              convo.push({
+                role: "user",
+                content: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
+              });
+              continue;
+            }
           }
         }
         console.log(`[mcp] step ${step + 1}: no tool call, replying direct`);
@@ -374,6 +403,9 @@ export class AnthropicProvider implements Provider {
         }
       }
       const freshCalls = mcpCalls.filter((c) => freshIds.has(c.id));
+      // Progress: real calls are about to run, so the text-only nudge
+      // counter starts over.
+      textOnlySteps = 0;
       convo.push({ role: "assistant", content: assistantContent });
       const results: any[] = [];
       for (const c of freshCalls) {

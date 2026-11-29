@@ -193,6 +193,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // Batch token renders: the LLM fires many tokens/sec; coalesce them into
   // one React update per animation frame.
   const streamRafRef = useRef(0);
+  // Live stream text buffer (runTurn writes, the ask-card handler may clear
+  // a silent question out of it — see the ask handler below).
+  const streamAccRef = useRef("");
 
   // Active clarifying question from the ask_user tool: shown as a card, the
   // user's reply resolves the pending tool call inside the running LLM turn.
@@ -420,9 +423,11 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       }
       const text = answer.trim();
       if (text) {
+        // The question commits as a plain assistant bubble — the ask UI is
+        // just a chat bubble now (no ❓ chrome).
         commitHistory([
           ...historyRef.current,
-          { role: "assistant", text: `❓ ${ask.question}` },
+          { role: "assistant", text: ask.question },
           { role: "user", text },
         ]);
         // Memory capture: onDone only sees the final reply, so the clarifying
@@ -430,7 +435,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         const now = Date.now();
         ctx.events.emit("message", {
           role: "assistant",
-          text: `❓ ${ask.question}`,
+          text: ask.question,
           ts: now,
         });
         ctx.events.emit("message", { role: "user", text, ts: now });
@@ -517,11 +522,25 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // registry). The question is spoken through the normal token pipeline so
   // TTS says it; the options follow as their own sentence — a voice-only
   // user never sees the card buttons. Typing, voice, or an option button
-  // resolves the turn.
+  // resolves the turn. Silent cards (the fallback routed the model's own
+  // question here, and the model just spoke it) show without re-speaking.
   useEffect(() => {
     const handler = (req: AskUserRequest) =>
       new Promise<string>((resolve) => {
-        onTokenRef.current?.(` ${req.question}`);
+        // Speak the question through the normal token pipeline so TTS says
+        // it (silent cards skip this — the model already spoke its own
+        // question in the streamed reply). The ask bubble below renders the
+        // question, so the live bubble is then cleared: the question shows
+        // exactly once, and answerAsk commits it to the transcript on
+        // answer. onDone commits result.text, never this buffer, so the
+        // model's intermediate step text stays ephemeral as before.
+        if (!req.silent) onTokenRef.current?.(` ${req.question}`);
+        if (streamRafRef.current) {
+          cancelAnimationFrame(streamRafRef.current);
+          streamRafRef.current = 0;
+        }
+        streamAccRef.current = "";
+        setStreaming("");
         if (req.options?.length) {
           const opts = req.options;
           const spoken =
@@ -607,11 +626,16 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       // its capabilities change; per-turn re-apply state starts clean.
       appliedReplyRef.current = {};
       onStreamStart();
-      let acc = "";
+      // Live stream buffer, shared with the ask-card handler: a silent card
+      // (the model's own question routed through the card) clears it so the
+      // question renders once — as the ask bubble — and not also as the
+      // tail of every later streamed step. onDone commits result.text, not
+      // this buffer, so clearing it never loses transcript content.
+      streamAccRef.current = "";
       let thought = "";
       const flushStreaming = () => {
         streamRafRef.current = 0;
-        setStreaming(acc);
+        setStreaming(streamAccRef.current);
       };
       const flushThinking = () => {
         thinkingRafRef.current = 0;
@@ -621,7 +645,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         wire,
         {
           onToken: (t) => {
-            acc += t;
+            streamAccRef.current += t;
             if (!streamRafRef.current) {
               streamRafRef.current = requestAnimationFrame(flushStreaming);
             }
@@ -1100,12 +1124,12 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   }, []);
 
   // Keep the newest message in view: history, stream tokens, live transcript,
-  // and errors all grow the tail of the list.
+  // and errors all grow the tail of the list — as does a pending ask bubble.
   const msgsRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = msgsRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [history, streaming, thinking, liveText, err]);
+  }, [history, streaming, thinking, liveText, err, pendingAsk]);
 
   const send = useCallback(() => {
     const text = input.trim();
@@ -1303,7 +1327,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             />
           ),
         )}
-        {sending && !streaming && !thinking && (
+        {sending && !streaming && !thinking && !pendingAsk && (
           <div className="cp-waiting">
             <span className="cp-live-dot" />
             <span>thinking…</span>
@@ -1339,6 +1363,39 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             streaming
           />
         )}
+        {pendingAsk && (
+          // The clarifying question renders as a normal assistant chat
+          // bubble in the flow — options inside it, no separate card.
+          <div className="cp-msg cp-msg-assistant">
+            <div className="cp-bubble cp-bubble-assistant cp-ask">
+              <div className="cp-ask-q">{pendingAsk.question}</div>
+              {pendingAsk.options && pendingAsk.options.length > 0 && (
+                <div className="cp-ask-opts">
+                  {pendingAsk.options.map((o, i) => (
+                    <button
+                      key={`${i}-${o}`}
+                      className="cp-ask-opt"
+                      onClick={() => answerAsk(o)}
+                    >
+                      {o}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="cp-ask-hint">
+                type or say your answer
+                {pendingAsk.options?.length ? " — or tap a choice" : ""} ·{" "}
+                <button
+                  key="skip"
+                  className="cp-ask-skip"
+                  onClick={() => answerAsk("")}
+                >
+                  skip
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {liveText && (
           <div className="cp-live">
             <span className="cp-live-dot" />
@@ -1352,35 +1409,6 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         )}
         {err && <div className="cp-err">{err}</div>}
       </div>
-      {pendingAsk && (
-        <div className="cp-ask">
-          <div className="cp-ask-q">{pendingAsk.question}</div>
-          {pendingAsk.options && pendingAsk.options.length > 0 && (
-            <div className="cp-ask-opts">
-              {pendingAsk.options.map((o, i) => (
-                <button
-                  key={`${i}-${o}`}
-                  className="cp-ask-opt"
-                  onClick={() => answerAsk(o)}
-                >
-                  {o}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="cp-ask-hint">
-            type or say your answer
-            {pendingAsk.options?.length ? " — or tap a choice" : ""} ·{" "}
-            <button
-              key="skip"
-              className="cp-ask-skip"
-              onClick={() => answerAsk("")}
-            >
-              skip
-            </button>
-          </div>
-        </div>
-      )}
       <ChatInput
         value={input}
         onChange={setInput}

@@ -670,12 +670,9 @@ const CHAT_CSS = `/* Confirm modal + buttons for the main window. It loads no ot
   line-height: 1.4;
 }
 
-/* Clarifying-question card */
+/* Clarifying question — laid out inside a normal assistant chat bubble
+   (the bubble itself supplies background/border/padding). */
 .cp-ask {
-  border: 1px solid rgba(143, 157, 255, 0.3);
-  background: rgba(143, 157, 255, 0.08);
-  border-radius: 11px;
-  padding: 9px 11px;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -683,7 +680,6 @@ const CHAT_CSS = `/* Confirm modal + buttons for the main window. It loads no ot
 
 .cp-ask-q {
   font-weight: 600;
-  font-size: 12px;
   color: #e8ecff;
 }
 

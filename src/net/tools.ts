@@ -183,7 +183,7 @@ export function mcpSystemHint(tools: McpWireTool[]): string {
   // models toward tool calls on ordinary chat.
   if (tools.length === 1 && tools[0].qualified === ASK_USER_QUALIFIED) {
     const now = new Date();
-    return `\n\nCurrent local time: ${now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}, ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} (24h).\nIf the user's request is unclear or is missing a detail you would need (a time, a date, which item, what text, etc.), call builtin__ask_user with {"question": "..."} and optionally 2-4 short "options" choices, then use the answer from the tool result. If the request is clear, do NOT call any tool and reply normally with text.`;
+    return `\n\nCurrent local time: ${now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}, ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} (24h).\nIf the user's request is unclear or is missing a detail you would need (a time, a date, which item, what text, etc.), call builtin__ask_user with {"question": "..."} plus 2-4 short "options" choices when natural ones exist (options are optional), then use the answer from the tool result. If the request is clear, do NOT call any tool and reply normally with text.`;
   }
   const lines = tools.map((t) => `- ${t.qualified}: ${t.description}`);
   const nav = tools.find((t) => t.name.toLowerCase().includes("navigat"));
@@ -195,21 +195,24 @@ export function mcpSystemHint(tools: McpWireTool[]): string {
   const alarmExample = tools.some(
     (t) => t.qualified === "alarms__alarm_create",
   )
-    ? `\nExample alarm task: user says "wake me at 7am" -> call alarms__alarm_create with {"hour": 7, "minute": 0}. User says "remind me in 10 minutes" -> call alarms__alarm_create with {"in_minutes": 10}. User says "move my 7am alarm to 8am" -> call alarms__alarm_list, then alarms__alarm_update with {"id": "<id from the list>", "hour": 8}. Alarm and timer requests NEVER use browser tools (no navigate, snapshot, or screenshot).`
+    ? `\nExample alarm task: user says "wake me at 7am" -> call alarms__alarm_create with {"hour": 7, "minute": 0}. User says "remind me in 10 minutes" -> call alarms__alarm_create with {"in_minutes": 10}. User says "move my 7am alarm to 8am" -> call alarms__alarm_list, then alarms__alarm_update with {"id": "<id from the list>", "hour": 8}. Alarm and timer requests NEVER use browser tools (no navigate, snapshot, or screenshot). The message field is just what the alarm says when it fires — use the user's request text and never ask the user for it; if the time is missing, call builtin__ask_user with a "what time" question only.`
     : "";
   const calendarExample = tools.some(
     (t) => t.qualified === "calendar__calendar_create",
   )
     ? `\nExample calendar task: user says "dentist appointment next Friday at 3pm" -> call calendar__calendar_create with {"title": "Dentist appointment", "date": "next Friday", "hour": 15, "minute": 0}. User says "what's on Friday?" -> call calendar__calendar_list. Dated events and birthdays NEVER use the alarm tools — alarms are for daily times, calendar is for specific dates.`
     : "";
+  const todoExample = tools.some((t) => t.qualified === "todos__todo_create")
+    ? `\nExample todo task: user says "add buy milk to my todos" -> call todos__todo_create with {"text": "buy milk"}. User says "what's on my list?" -> call todos__todo_list. User says "mark the milk one done" -> call todos__todo_list, then todos__todo_update with {"id": "<id from the list>", "done": true}. Todos are undated checklist items — dated requests ("remind me Friday at 3pm") go to the alarm or calendar tools instead.`
+    : "";
   const askExample = tools.some((t) => t.qualified === ASK_USER_QUALIFIED)
-    ? `\nClarifying questions: if the request is ambiguous or missing required information (no time, no date, unclear which item), call builtin__ask_user with {"question": "...", "options": ["..."]} (options optional) instead of guessing. Ask ONE question, read the answer from the tool result, then continue. NEVER call ask_user when the request is already clear.`
+    ? `\nClarifying questions: if the request is ambiguous or missing required information (no time, no date, unclear which item), call builtin__ask_user with {"question": "...", "options": ["..."]} instead of guessing. "options" is optional, but include 2-4 short choices whenever natural ones exist (times, yes/no, item names) so the user can tap instead of typing. Ask ONE question, read the answer from the tool result, then continue. NEVER call ask_user when the request is already clear.`
     : "";
   // Models have no clock of their own: "in a bit", "tonight", and 12-hour
   // times all depend on the current moment. Stamp it into every system hint.
   const now = new Date();
   const timeLine = `\nCurrent local time: ${now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}, ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} (24h). Use it to resolve relative requests ("in 10 minutes", "tonight") into concrete times.`;
-  return `\n\nYou have MCP tools available via native function calls (tool_choice auto). Tool use is optional: for ordinary conversation that needs no action (greetings, feelings, general questions), reply directly and call no tool. Work step by step: call ONE tool, read its result, then call the NEXT tool the task needs. NEVER stop after the first tool if the user's request has more steps (e.g. open page THEN fill form THEN submit). Only reply with the final text once every requested action is done. Do not describe actions in text instead of calling tools. Persona style and expressive speech tags apply to your FINAL spoken reply only — they never replace calling the tool the request needs. Do not reveal passwords or secrets in your reply text.${timeLine}${navExample}${alarmExample}${calendarExample}${askExample}\nAvailable:\n${lines.join("\n")}\nAfter each tool result, either call the next needed tool or reply normally with text.`;
+  return `\n\nYou have MCP tools available via native function calls (tool_choice auto). Tool use is optional: for ordinary conversation that needs no action (greetings, feelings, general questions), reply directly and call no tool. Work step by step: call ONE tool, read its result, then call the NEXT tool the task needs. NEVER stop after the first tool if the user's request has more steps (e.g. open page THEN fill form THEN submit). Only reply with the final text once every requested action is done. Do not describe actions in text instead of calling tools. Persona style and expressive speech tags apply to your FINAL spoken reply only — they never replace calling the tool the request needs. Do not reveal passwords or secrets in your reply text.${timeLine}${navExample}${alarmExample}${calendarExample}${todoExample}${askExample}\nAvailable:\n${lines.join("\n")}\nAfter each tool result, either call the next needed tool or reply normally with text.`;
 }
 
 export function toOpenAITools(tools: McpWireTool[]): unknown[] {

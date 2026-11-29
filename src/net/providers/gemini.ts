@@ -17,12 +17,14 @@ import {
 import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
+  MCP_MAX_TEXT_STEPS,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
   taskLooksComplete,
-  originalGoal,
   toolResultMessage,
+  lastUserText,
+  askUserAnswer,
 } from "../loop";
 import {
   buildMessages,
@@ -83,8 +85,14 @@ export class GeminiProvider implements Provider {
               ]
             : [{ text: msgText(m) }],
       }));
-    const goal = originalGoal(builtBase.filter((m) => m.role !== "system"));
+    // The turn's request: the newest real user message, not the session's
+    // oldest one (the wire carries up to 30 turns of history — see
+    // lastUserText, which reads Gemini's parts shape directly).
+    const goal = lastUserText(contents);
     const callsSoFar: Array<{ qualified: string; args: unknown }> = [];
+    // Consecutive text-only steps nudged without progress (see
+    // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
+    let textOnlySteps = 0;
     // Context-fill detection (net/compact.ts): see openai.ts. Gemini reports
     // cumulative usageMetadata on every chunk.
     let lastUsage: ProviderUsage | undefined;
@@ -203,15 +211,12 @@ export class GeminiProvider implements Provider {
       }
       if (!mcpCalls.length || step === MCP_MAX_STEPS) {
         if (!mcpCalls.length && step < MCP_MAX_STEPS && mcpArmed) {
-          const lastUser = [...contents]
-            .reverse()
-            .find((c: any) => c?.role === "user");
           const fbRaw = keywordFallback(
-            typeof lastUser?.parts?.[0]?.text === "string"
-              ? lastUser.parts[0].text
-              : goal,
+            lastUserText(contents),
             mcpTools,
             callsSoFar,
+            askUserAnswer(contents),
+            accText,
           );
           const fb = fbRaw && dropDuplicateAlarms([fbRaw], callsSoFar)[0];
           if (fb) {
@@ -219,6 +224,7 @@ export class GeminiProvider implements Provider {
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
             callsSoFar.push(fb);
+            textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
             contents = [
               ...contents,
@@ -230,23 +236,33 @@ export class GeminiProvider implements Provider {
             ];
             continue;
           }
+          // Capped: a goal no available tool can complete (missing detail
+          // nobody asks about) would otherwise nudge forever, re-streaming
+          // the same text into the bubble each step.
           if (!taskLooksComplete(goal, callsSoFar)) {
-            console.log(
-              `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
-            );
-            contents = [
-              ...contents,
-              { role: "model", parts: [{ text: accText }] },
-              {
-                role: "user",
-                parts: [
-                  {
-                    text: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
-                  },
-                ],
-              },
-            ];
-            continue;
+            if (textOnlySteps >= MCP_MAX_TEXT_STEPS) {
+              console.log(
+                `[mcp] step ${step + 1}: nudge cap reached, accepting the text reply`,
+              );
+            } else {
+              textOnlySteps++;
+              console.log(
+                `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
+              );
+              contents = [
+                ...contents,
+                { role: "model", parts: [{ text: accText }] },
+                {
+                  role: "user",
+                  parts: [
+                    {
+                      text: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
+                    },
+                  ],
+                },
+              ];
+              continue;
+            }
           }
         }
         console.log(`[mcp] step ${step + 1}: no tool call, replying direct`);
@@ -290,6 +306,9 @@ export class GeminiProvider implements Provider {
         continue;
       }
       contents = [...contents, { role: "model", parts: [{ text: accText }] }];
+      // Progress: real calls are about to run, so the text-only nudge
+      // counter starts over.
+      textOnlySteps = 0;
       for (const c of freshCalls) {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
