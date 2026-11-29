@@ -1,10 +1,12 @@
 // Port of the host's app/src/context.ts. Local additions: the compact-marker
-// handling in buildWire, the 80% auto-compact threshold, and token-estimate
-// helpers for the context-usage indicator (see net/compact.ts).
+// handling in buildWire, the 80% auto-compact threshold, token-estimate
+// helpers for the context-usage indicator (see net/compact.ts), and the
+// expression-only-turn wire filter (see isTagOnlyAssistant).
 
 import type { ChatAttachment, ChatMessage } from "./net/protocol";
 import type { Msg } from "./chat-history";
 import { attachmentNote, attachmentTokenEstimate } from "./net/attachments";
+import { getReplyContribution } from "./net/reply";
 
 // Newest-first budget: 30 user+assistant pairs (60 msgs). The leading
 // system/persona message is always pinned — providers build it into
@@ -20,6 +22,49 @@ export const COMPACT_THRESHOLD = 0.8;
 function msgContentText(c: ChatMessage["content"]): string {
   if (typeof c === "string") return c;
   return JSON.stringify(c ?? "");
+}
+
+// ─── Expression-only assistant turns ───
+// Reply engines drive the model toward inline emotion/motion tags
+// (<<happy1>>, <<emotion: happy1>>, and bracketed [name] / (name) / 【name】
+// variants — the bare and spaced forms are what small models actually emit,
+// see the sakura normalizer). A turn whose text is ONLY tags carries no
+// conversational content, but kept in the wire it works as a few-shot
+// example: small local models copy the pattern and answer with tags instead
+// of words (reproduced against ollama). The transcript keeps these turns —
+// they are what the avatar displayed — the wire drops them.
+
+const ANGLE_TAG_RE = /<<[^<>]{1,40}>>/g;
+const BRACKET_TAG_RE = /[[(【]([^[\]()【】]{1,40})[\])】]/g;
+
+/** Emotion/motion names the active reply owner knows (schema enums); the
+ *  bracketed variants are only stripped when the name is one of these, so
+ *  ordinary parenthesized prose survives. */
+function knownReplyTagNames(): Set<string> {
+  const props = getReplyContribution()?.schema?.properties;
+  const names = new Set<string>();
+  for (const prop of Object.values(props ?? {})) {
+    const values = (prop as { enum?: unknown })?.enum;
+    if (Array.isArray(values)) {
+      for (const v of values) if (typeof v === "string") names.add(v.trim().toLowerCase());
+    }
+  }
+  return names;
+}
+
+/** The message text without inline reply tags — what a listener would hear. */
+export function speakableText(text: string): string {
+  const known = knownReplyTagNames();
+  let out = text.replace(ANGLE_TAG_RE, " ");
+  out = out.replace(BRACKET_TAG_RE, (full, name: string) =>
+    known.has(name.trim().toLowerCase()) ? " " : full,
+  );
+  return out.trim();
+}
+
+/** Assistant turns that are nothing but emotion/motion tags. */
+export function isTagOnlyAssistant(m: Msg): boolean {
+  return m.role === "assistant" && speakableText(m.text).length === 0;
 }
 
 export function buildWire(history: Array<Msg | { role: "system"; text: string }>): ChatMessage[] {
@@ -54,12 +99,41 @@ export function buildWire(history: Array<Msg | { role: "system"; text: string }>
       break;
     }
   }
-  const tail = rest.slice(-MAX_WIRE_MSGS);
-  return [
-    ...sys,
-    ...summary,
-    ...tail.map((m) => wireMessage(m)),
-  ];
+  const tail = rest
+    // Expression-only assistant turns never reach the model (see
+    // isTagOnlyAssistant) — they would teach it to answer tag-only.
+    .filter((m) => !isTagOnlyAssistant(m))
+    .slice(-MAX_WIRE_MSGS)
+    .map((m) => wireMessage(m));
+  return mergeSameRole([...sys, ...summary, ...tail]);
+}
+
+/** Providers with strict alternation (Anthropic) reject consecutive
+ *  same-role messages; dropping tag-only assistant turns creates exactly
+ *  that. Plain-text same-role neighbors merge with a newline — semantically
+ *  "said in sequence". Attachment-bearing messages stay separate. */
+function mergeSameRole(msgs: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const m of msgs) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.role === m.role &&
+      (m.role === "user" || m.role === "assistant") &&
+      !prev.attachments?.length &&
+      !m.attachments?.length
+    ) {
+      const prevText = typeof prev.content === "string" ? prev.content : "";
+      const nextText = typeof m.content === "string" ? m.content : "";
+      out[out.length - 1] = {
+        ...prev,
+        content: prevText ? `${prevText}\n${nextText}` : nextText,
+      } as ChatMessage;
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
 }
 
 /** A stored message as a provider-agnostic wire message. Attachments with

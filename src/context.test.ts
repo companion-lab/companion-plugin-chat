@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { buildWire, estimateContextTokens } from "./context";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  buildWire,
+  estimateContextTokens,
+  isTagOnlyAssistant,
+  speakableText,
+} from "./context";
 import type { Msg } from "./chat-history";
 
 const att = (name: string, dataBase64?: string) => ({
@@ -7,6 +12,92 @@ const att = (name: string, dataBase64?: string) => ({
   mime: "image/png",
   size: dataBase64?.length ?? 0,
   ...(dataBase64 ? { dataBase64 } : {}),
+});
+
+// ─── Expression-only turn handling ───
+
+describe("speakableText", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("strips bare angle-bracket tags", () => {
+    expect(speakableText("<<happy1>>")).toBe("");
+    expect(speakableText("<<happy1>><<neutral1>>")).toBe("");
+    // The spaced prefixed form small models emit.
+    expect(speakableText("<<emotion: happy1>>\n\nWhy did the scarecrow win?")).toBe(
+      "Why did the scarecrow win?",
+    );
+  });
+
+  it("strips bracketed variants only for names the reply owner knows", () => {
+    vi.stubGlobal("__companion_host__", {
+      reply: {
+        get: () => ({
+          schema: {
+            properties: {
+              emotion: { enum: ["happy1", "neutral1"] },
+              motion: { enum: ["none"] },
+            },
+          },
+        }),
+      },
+    });
+    expect(speakableText("【happy1】")).toBe("");
+    expect(speakableText("[happy1] (neutral1)")).toBe("");
+    // Ordinary parenthesized prose survives — "mostly" is not a tag name.
+    expect(speakableText("I am fine (mostly)")).toBe("I am fine (mostly)");
+  });
+
+  it("keeps real text intact", () => {
+    expect(speakableText("Here is your joke: outstanding!")).toBe(
+      "Here is your joke: outstanding!",
+    );
+  });
+});
+
+describe("isTagOnlyAssistant", () => {
+  it("matches assistant turns that are nothing but tags", () => {
+    expect(isTagOnlyAssistant({ role: "assistant", text: "<<happy1>>" })).toBe(true);
+    expect(isTagOnlyAssistant({ role: "assistant", text: "<<playful1>><<happy1>>" })).toBe(true);
+    // User messages and text-bearing turns are never tag-only.
+    expect(isTagOnlyAssistant({ role: "user", text: "<<happy1>>" })).toBe(false);
+    expect(
+      isTagOnlyAssistant({ role: "assistant", text: "<<happy1>> here is a joke" }),
+    ).toBe(false);
+  });
+});
+
+describe("buildWire expression-only filtering", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("drops tag-only assistant turns and merges the neighboring user messages", () => {
+    const history: Msg[] = [
+      { role: "user", text: "Hello" },
+      { role: "assistant", text: "<<happy1>>" },
+      { role: "user", text: "Meh." },
+      { role: "assistant", text: "<<neutral1>>" },
+      { role: "user", text: "tell me a joke" },
+    ];
+    expect(buildWire(history)).toEqual([
+      { role: "user", content: "Hello\nMeh.\ntell me a joke" },
+    ]);
+  });
+
+  it("keeps assistant turns that carry real text alongside tags", () => {
+    const history: Msg[] = [
+      { role: "user", text: "tell me a joke" },
+      { role: "assistant", text: "<<emotion: happy1>>\n\nWhy did the scarecrow win?" },
+      { role: "user", text: "another one" },
+    ];
+    expect(buildWire(history)).toEqual([
+      { role: "user", content: "tell me a joke" },
+      { role: "assistant", content: "<<emotion: happy1>>\n\nWhy did the scarecrow win?" },
+      { role: "user", content: "another one" },
+    ]);
+  });
 });
 
 describe("buildWire", () => {

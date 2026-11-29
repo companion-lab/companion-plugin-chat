@@ -25,10 +25,18 @@
 //   reaction), and the alarms/calendar "plugin:*:alarm-fired" announcements
 //   use the vendored tauri bridge (plugin ctx.events is namespaced).
 // - STT idle-unload reads the host perf config via the vendored bridge.
-// - History lives in the plugin chat-history store (ctx.storage-backed).
+// - History lives in the plugin chat-history store (ctx.storage-backed) as
+//   multiple sessions; the header title opens the session picker
+//   (SessionList.tsx) — new chat / switch / delete.
 // - ConfirmModal comes from the host UI kit (ctx.ui).
 
-import { useEffect, useRef, useState, useCallback, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useCallback,
+  useSyncExternalStore,
+} from "react";
 import type { PluginContext, TtsStream } from "@companion-lab/plugin";
 import type { ChatMessage } from "./net/protocol";
 import type { ProviderUsage } from "./net/types";
@@ -49,13 +57,19 @@ import { tauriListen, tauriEmit, tauriInvoke } from "./tauri";
 import { normalizeWakeWord, extractWakeCommand } from "./wakeword";
 import { MessageBubble } from "./MessageBubble";
 import { ChatInput } from "./ChatInput";
+import { SessionList } from "./SessionList";
 import { injectStyles } from "./styles";
 import {
   getChatHistory,
-  saveChatHistory,
   setHistorySnapshot,
-  clearChatHistory,
+  flushChatHistorySave,
   subscribeChatHistory,
+  getSessions,
+  getActiveSessionId,
+  subscribeSessions,
+  newChatSession,
+  switchChatSession,
+  deleteChatSession,
   type Msg,
 } from "./chat-history";
 import {
@@ -132,32 +146,25 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   injectStyles();
 
   const api = useSyncExternalStore(subscribeChatSettings, getApiSettings);
-  const persona = useSyncExternalStore(subscribeChatSettings, getPersonaSettings);
+  const persona = useSyncExternalStore(
+    subscribeChatSettings,
+    getPersonaSettings,
+  );
   const history = useSyncExternalStore(subscribeChatHistory, getChatHistory);
+  const sessions = useSyncExternalStore(subscribeSessions, getSessions);
+  const activeSessionId = useSyncExternalStore(
+    subscribeSessions,
+    getActiveSessionId,
+  );
 
-  const [confirmClear, setConfirmClear] = useState(false);
-  const saveTimerRef = useRef<number | null>(null);
+  // Session picker popover (header title button) + pending delete from the
+  // picker/trash, resolved through ConfirmModal.
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const persist = useCallback((next: Msg[]) => {
-    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      saveTimerRef.current = null;
-      saveChatHistory(next);
-    }, 500);
-  }, []);
-
-  // Forward-declared so clearHistory can stop an in-flight turn.
+  // Forward-declared so the session handlers can stop an in-flight turn.
   const stopRef = useRef<() => void>(() => {});
 
-  const clearHistory = useCallback(() => {
-    setConfirmClear(false);
-    stopRef.current();
-    clearChatHistory();
-    setStreaming("");
-    setThinking("");
-    lastUsageRef.current = null;
-    setUsage(null);
-  }, []);
   const [input, setInput] = useState("");
   // Files picked/pasted but not sent yet (see net/attachments.ts). Cleared
   // on send; chips render in ChatInput above the row.
@@ -173,7 +180,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const isSendingRef = useRef(false);
   // Messages typed while a turn is in flight, replayed when it finishes.
   // Attachments ride along so a queued send doesn't lose its files.
-  const pendingQueueRef = useRef<Array<{ text: string; attachments?: PendingAttachment[] }>>([]);
+  const pendingQueueRef = useRef<
+    Array<{ text: string; attachments?: PendingAttachment[] }>
+  >([]);
   // Auto-compact (net/compact.ts): server-reported usage of the last turn
   // (the real context fill), the transient compacting state, and its guard
   // against concurrent sends while a summary is in flight.
@@ -196,21 +205,18 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // record that repeats a mid-stream tag doesn't re-trigger (a repeated
   // triggerMotion would restart the motion). Reset per turn in runTurn.
   const appliedReplyRef = useRef<Record<string, unknown>>({});
-  const applyReplyData = useCallback(
-    (data: Record<string, unknown>) => {
-      if (!data || typeof data !== "object") return;
-      const reply = getReplyContribution();
-      if (!reply) return;
-      const fresh: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(data)) {
-        if (appliedReplyRef.current[k] === v) continue;
-        appliedReplyRef.current[k] = v;
-        fresh[k] = v;
-      }
-      if (Object.keys(fresh).length) reply.apply(fresh);
-    },
-    [],
-  );
+  const applyReplyData = useCallback((data: Record<string, unknown>) => {
+    if (!data || typeof data !== "object") return;
+    const reply = getReplyContribution();
+    if (!reply) return;
+    const fresh: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (appliedReplyRef.current[k] === v) continue;
+      appliedReplyRef.current[k] = v;
+      fresh[k] = v;
+    }
+    if (Object.keys(fresh).length) reply.apply(fresh);
+  }, []);
 
   // ─── Speech (panel-owned, via ctx.services) ───
   // The stream is created lazily on the first token, exactly like the host's
@@ -349,7 +355,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const arm = useCallback(() => {
     armedRef.current = true;
     setArmed(true);
-    if (pendingWakeTimeout.current !== null) window.clearTimeout(pendingWakeTimeout.current);
+    if (pendingWakeTimeout.current !== null)
+      window.clearTimeout(pendingWakeTimeout.current);
     pendingWakeTimeout.current = window.setTimeout(() => {
       disarm();
     }, 8000);
@@ -365,56 +372,74 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     );
   }, [api.provider, api.url, api.key, api.model, persona]);
 
-  useEffect(() => () => { sttRef.current?.stop(); }, []);
+  useEffect(
+    () => () => {
+      sttRef.current?.stop();
+    },
+    [],
+  );
 
   // Flush any pending debounced save on unmount.
-  useEffect(() => () => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveChatHistory(historyRef.current);
-    }
-  }, []);
+  useEffect(
+    () => () => {
+      void flushChatHistorySave();
+    },
+    [],
+  );
 
   const historyRef = useRef(history);
   historyRef.current = history;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  // The session-id checks below read the STORE (getActiveSessionId) rather
+  // than render state: store state updates synchronously on commit — the
+  // render refs lag, and the very first message of a fresh state would
+  // otherwise look like a mid-flight session switch.
 
   const commitHistory = useCallback((next: Msg[]) => {
     // The store snapshot is the single source of truth; the panel re-renders
-    // through its subscription. Storage writes stay debounced (as in the
-    // host); the unmount flush below forces any pending save.
+    // through its subscription. Persistence is debounced inside the store
+    // and keyed to the session active when the save was scheduled — switches
+    // flush first, so a write can never land in the wrong transcript.
     setHistorySnapshot(next);
     historyRef.current = next;
-    persist(next);
-  }, [persist]);
+  }, []);
 
   // Resolve the pending ask_user tool call with `answer` ("" = skipped,
   // timed out or cancelled) and keep the Q&A in the transcript so it stays
   // in context for the next turn.
-  const answerAsk = useCallback((answer: string) => {
-    const ask = pendingAskRef.current;
-    if (!ask) return false;
-    pendingAskRef.current = null;
-    setPendingAsk(null);
-    if (askTimerRef.current !== null) {
-      window.clearTimeout(askTimerRef.current);
-      askTimerRef.current = null;
-    }
-    const text = answer.trim();
-    if (text) {
-      commitHistory([
-        ...historyRef.current,
-        { role: "assistant", text: `❓ ${ask.question}` },
-        { role: "user", text },
-      ]);
-      // Memory capture: onDone only sees the final reply, so the clarifying
-      // question and the user's answer are captured here instead.
-      const now = Date.now();
-      ctx.events.emit("message", { role: "assistant", text: `❓ ${ask.question}`, ts: now });
-      ctx.events.emit("message", { role: "user", text, ts: now });
-    }
-    ask.resolve(text);
-    return true;
-  }, [ctx, commitHistory]);
+  const answerAsk = useCallback(
+    (answer: string) => {
+      const ask = pendingAskRef.current;
+      if (!ask) return false;
+      pendingAskRef.current = null;
+      setPendingAsk(null);
+      if (askTimerRef.current !== null) {
+        window.clearTimeout(askTimerRef.current);
+        askTimerRef.current = null;
+      }
+      const text = answer.trim();
+      if (text) {
+        commitHistory([
+          ...historyRef.current,
+          { role: "assistant", text: `❓ ${ask.question}` },
+          { role: "user", text },
+        ]);
+        // Memory capture: onDone only sees the final reply, so the clarifying
+        // question and the user's answer are captured here instead.
+        const now = Date.now();
+        ctx.events.emit("message", {
+          role: "assistant",
+          text: `❓ ${ask.question}`,
+          ts: now,
+        });
+        ctx.events.emit("message", { role: "user", text, ts: now });
+      }
+      ask.resolve(text);
+      return true;
+    },
+    [ctx, commitHistory],
+  );
 
   const answerAskRef = useRef(answerAsk);
   answerAskRef.current = answerAsk;
@@ -424,6 +449,69 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const dismissAsk = useCallback(() => {
     answerAskRef.current("");
   }, []);
+
+  // ─── Sessions (header popover; SessionList.tsx + chat-history.ts) ───
+  // Every entry point stops an in-flight turn first: its reply would belong
+  // to the transcript the user is leaving (runTurn/sendText guard the commit
+  // path; stop() also drops the queued-send replay).
+
+  // Reset the per-transcript transient UI when the active session changes.
+  const resetTurnState = useCallback(() => {
+    setStreaming("");
+    setThinking("");
+    setErr(null);
+    lastUsageRef.current = null;
+    setUsage(null);
+    dismissAsk();
+  }, [dismissAsk]);
+
+  const startNewSession = useCallback(() => {
+    setSessionsOpen(false);
+    setConfirmDeleteId(null);
+    stopRef.current();
+    newChatSession();
+    resetTurnState();
+  }, [resetTurnState]);
+
+  const switchSession = useCallback(
+    (id: string) => {
+      setSessionsOpen(false);
+      setConfirmDeleteId(null);
+      if (id === getActiveSessionId()) return;
+      stopRef.current();
+      switchChatSession(id);
+      resetTurnState();
+    },
+    [resetTurnState],
+  );
+
+  const deleteSessionNow = useCallback(
+    (id: string) => {
+      setConfirmDeleteId(null);
+      setSessionsOpen(false);
+      if (id === getActiveSessionId()) {
+        stopRef.current();
+        resetTurnState();
+      }
+      deleteChatSession(id);
+    },
+    [resetTurnState],
+  );
+
+  // Sessions with messages confirm through the modal; empty ones (from a
+  // "New chat" that never got a message) go immediately.
+  const requestDeleteSession = useCallback(
+    (id: string) => {
+      const meta = sessionsRef.current.find((s) => s.id === id);
+      if (meta && meta.msgCount > 0) {
+        setSessionsOpen(false);
+        setConfirmDeleteId(id);
+      } else {
+        deleteSessionNow(id);
+      }
+    },
+    [deleteSessionNow],
+  );
 
   // ask_user tool calls land here from the provider loop (net/ask-user
   // registry). The question is spoken through the normal token pipeline so
@@ -443,7 +531,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           onTokenRef.current?.(` Your options: ${spoken}.`);
         }
         setPendingAsk({ ...req, resolve });
-        if (askTimerRef.current !== null) window.clearTimeout(askTimerRef.current);
+        if (askTimerRef.current !== null)
+          window.clearTimeout(askTimerRef.current);
         askTimerRef.current = window.setTimeout(() => {
           askTimerRef.current = null;
           answerAskRef.current("");
@@ -481,7 +570,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         .then((off) => offs.push(off))
         .catch(() => {});
     }
-    return () => { for (const off of offs) off(); };
+    return () => {
+      for (const off of offs) off();
+    };
   }, [commitHistory]);
 
   // Release the STT model memory once the mic stops for good (not on
@@ -497,219 +588,290 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // assistant message to the live history when the turn completes.
   // `memoryContext` is the memory plugin's recall block for this turn (see
   // ./net/memory.ts); ""/undefined = no memory (plugin absent/disabled).
-  const runTurn = useCallback(async (wire: ChatMessage[], memoryContext?: string) => {
-    isSendingRef.current = true;
-    setSending(true);
-    setErr(null);
-    setStreaming("");
-    setThinking("");
-    // The reply owner (e.g. the avatar engine) re-registers its shape when
-    // its capabilities change; per-turn re-apply state starts clean.
-    appliedReplyRef.current = {};
-    onStreamStart();
-    let acc = "";
-    let thought = "";
-    const flushStreaming = () => {
-      streamRafRef.current = 0;
-      setStreaming(acc);
-    };
-    const flushThinking = () => {
-      thinkingRafRef.current = 0;
-      setThinking(thought);
-    };
-    await clientRef.current!.chat(wire, {
-      onToken: (t) => {
-        acc += t;
-        if (!streamRafRef.current) {
-          streamRafRef.current = requestAnimationFrame(flushStreaming);
-        }
-        onStreamToken(t);
-      },
-      onThinking: (t) => {
-        thought += t;
-        if (!thinkingRafRef.current) {
-          thinkingRafRef.current = requestAnimationFrame(flushThinking);
-        }
-      },
-      onData: applyReplyData,
-      onUsage: (u) => {
-        lastUsageRef.current = u;
-        setUsage(u);
-      },
-      onDone: (full) => {
-        if (streamRafRef.current) {
-          cancelAnimationFrame(streamRafRef.current);
-          streamRafRef.current = 0;
-        }
-        if (thinkingRafRef.current) {
-          cancelAnimationFrame(thinkingRafRef.current);
-          thinkingRafRef.current = 0;
-        }
-        // Build from live history: an ask_user answer committed mid-turn
-        // must survive into the final transcript (base is stale by then).
-        const updated: Msg[] = [...historyRef.current, { role: "assistant", text: full }];
-        commitHistory(updated);
-        // Memory capture: the reply is stored alongside the user message.
-        ctx.events.emit("message", { role: "assistant", text: full, ts: Date.now() });
-        setStreaming("");
-        setThinking("");
-        isSendingRef.current = false;
-        setSending(false);
-        onStreamDone(full);
-        const queued = pendingQueueRef.current.splice(0);
-        if (queued.length > 0) {
-          // Plain texts merge into one message (as before); any queued
-          // message with attachments replays as its own turn so the files
-          // stay attached.
-          if (queued.every((q) => !q.attachments?.length)) {
-            sendTextRef.current(queued.map((q) => q.text).join(" "));
-          } else {
-            for (const q of queued) void sendTextRef.current(q.text, q.attachments);
+  const runTurn = useCallback(
+    async (
+      wire: ChatMessage[],
+      memoryContext: string | undefined,
+      turnSessionId: string | null,
+    ) => {
+      // `turnSessionId` is the session the request belongs to (the caller
+      // reads it from the store right after committing the user message): a
+      // mid-turn switch must not land the reply in the new transcript (the
+      // onDone guard below drops it).
+      isSendingRef.current = true;
+      setSending(true);
+      setErr(null);
+      setStreaming("");
+      setThinking("");
+      // The reply owner (e.g. the avatar engine) re-registers its shape when
+      // its capabilities change; per-turn re-apply state starts clean.
+      appliedReplyRef.current = {};
+      onStreamStart();
+      let acc = "";
+      let thought = "";
+      const flushStreaming = () => {
+        streamRafRef.current = 0;
+        setStreaming(acc);
+      };
+      const flushThinking = () => {
+        thinkingRafRef.current = 0;
+        setThinking(thought);
+      };
+      await clientRef.current!.chat(
+        wire,
+        {
+          onToken: (t) => {
+            acc += t;
+            if (!streamRafRef.current) {
+              streamRafRef.current = requestAnimationFrame(flushStreaming);
+            }
+            onStreamToken(t);
+          },
+          onThinking: (t) => {
+            thought += t;
+            if (!thinkingRafRef.current) {
+              thinkingRafRef.current = requestAnimationFrame(flushThinking);
+            }
+          },
+          onData: applyReplyData,
+          onUsage: (u) => {
+            lastUsageRef.current = u;
+            setUsage(u);
+          },
+          onDone: (full) => {
+            if (streamRafRef.current) {
+              cancelAnimationFrame(streamRafRef.current);
+              streamRafRef.current = 0;
+            }
+            if (thinkingRafRef.current) {
+              cancelAnimationFrame(thinkingRafRef.current);
+              thinkingRafRef.current = 0;
+            }
+            // The user switched sessions mid-turn: the reply belongs to the
+            // session the turn started in — drop it (memory capture and queued
+            // replay too) and just reset the sending state.
+            if (getActiveSessionId() !== turnSessionId) {
+              isSendingRef.current = false;
+              setSending(false);
+              return;
+            }
+            // Build from live history: an ask_user answer committed mid-turn
+            // must survive into the final transcript (base is stale by then).
+            const updated: Msg[] = [
+              ...historyRef.current,
+              { role: "assistant", text: full },
+            ];
+            commitHistory(updated);
+            // Memory capture: the reply is stored alongside the user message.
+            ctx.events.emit("message", {
+              role: "assistant",
+              text: full,
+              ts: Date.now(),
+            });
+            setStreaming("");
+            setThinking("");
+            isSendingRef.current = false;
+            setSending(false);
+            onStreamDone(full);
+            const queued = pendingQueueRef.current.splice(0);
+            if (queued.length > 0) {
+              // Plain texts merge into one message (as before); any queued
+              // message with attachments replays as its own turn so the files
+              // stay attached.
+              if (queued.every((q) => !q.attachments?.length)) {
+                sendTextRef.current(queued.map((q) => q.text).join(" "));
+              } else {
+                for (const q of queued)
+                  void sendTextRef.current(q.text, q.attachments);
+              }
+            }
+          },
+          onError: (e) => {
+            if (streamRafRef.current) {
+              cancelAnimationFrame(streamRafRef.current);
+              streamRafRef.current = 0;
+            }
+            if (thinkingRafRef.current) {
+              cancelAnimationFrame(thinkingRafRef.current);
+              thinkingRafRef.current = 0;
+            }
+            setErr(e.message);
+            setStreaming("");
+            setThinking("");
+            isSendingRef.current = false;
+            setSending(false);
+            dismissAsk();
+          },
+          onAbort: () => {
+            // User-cancelled: silent reset, no error banner, queue dropped.
+            if (streamRafRef.current) {
+              cancelAnimationFrame(streamRafRef.current);
+              streamRafRef.current = 0;
+            }
+            if (thinkingRafRef.current) {
+              cancelAnimationFrame(thinkingRafRef.current);
+              thinkingRafRef.current = 0;
+            }
+            setStreaming("");
+            setThinking("");
+            isSendingRef.current = false;
+            setSending(false);
+            dismissAsk();
+          },
+        },
+        memoryContext,
+      );
+    },
+    [
+      ctx,
+      onStreamStart,
+      onStreamToken,
+      onStreamDone,
+      commitHistory,
+      dismissAsk,
+    ],
+  );
+
+  const sendText = useCallback(
+    async (text: string, attachments?: PendingAttachment[]) => {
+      if (!text && !attachments?.length) return;
+      // While a clarifying question is open, any typed message answers it
+      // instead of starting a new turn.
+      if (pendingAskRef.current) {
+        setInput("");
+        answerAskRef.current(text);
+        return;
+      }
+      if (isSendingRef.current || compactingRef.current) {
+        pendingQueueRef.current.push({ text, attachments });
+        return;
+      }
+      setInput("");
+      // Commit first so the bubble appears instantly; memory + compaction
+      // happen between commit and turn.
+      const prev = historyRef.current;
+      const atts: Msg["attachments"] = attachments?.length
+        ? attachments.map((a) => ({
+            name: a.name,
+            mime: a.mime,
+            size: a.size,
+            dataBase64: a.base64,
+            ...(a.frames?.length ? { frames: a.frames } : {}),
+          }))
+        : undefined;
+      const userMsg: Msg = {
+        role: "user",
+        text,
+        ...(atts ? { attachments: atts } : {}),
+      };
+      const next: Msg[] = [...prev, userMsg];
+      commitHistory(next);
+      // The message belongs to the session active AFTER the commit — the store
+      // auto-creates one when none exists, so read the id from the store
+      // (synchronous) instead of render state (which lags until the re-render).
+      const sendSessionId = getActiveSessionId();
+      // Memory plugin integration (see ./net/memory.ts): the capture event
+      // lands in the memory plugin's vector store, and its recall block for
+      // this message rides in the system prompt. Both degrade to no-ops when
+      // the memory plugin is absent/disabled/unconfigured. Attachment bytes
+      // don't cross the event — just names, so recall knows a file existed.
+      const memoryText = atts?.length
+        ? `${text}${text ? "\n" : ""}[attached: ${atts.map((a) => a.name).join(", ")}]`
+        : text;
+      ctx.events.emit("message", {
+        role: "user",
+        text: memoryText,
+        ts: Date.now(),
+      });
+      const memoryContext = await fetchMemoryContext(memoryText);
+      // The user switched sessions while the recall fetch was in flight: the
+      // message already sits in its own session's transcript — don't continue
+      // this turn (or a compact re-commit) into the new one.
+      if (getActiveSessionId() !== sendSessionId) return;
+      // Auto-compact (net/compact.ts): project this turn's context fill and,
+      // at COMPACT_THRESHOLD of the configured window, summarize older
+      // history first. Any failure just logs — the uncompacted wire still
+      // goes out, chat never blocks on a summary. Attachments count at their
+      // flat per-kind estimates (context.ts), not their base64 length.
+      let base = prev;
+      const attTokens = (atts ?? []).reduce(
+        (k, a) =>
+          k + attachmentTokenEstimate(a.mime, a.dataBase64 ?? "", a.frames),
+        0,
+      );
+      const lastIn = lastUsageRef.current?.inputTokens ?? 0;
+      const projected =
+        lastIn > 0
+          ? lastIn + estimateTokens(text) + attTokens
+          : estimateContextTokens(
+              buildWire(base),
+              buildSystemPrompt(persona, memoryContext),
+              memoryContext,
+            ) +
+            estimateTokens(text) +
+            attTokens;
+      if (
+        api.autoCompact &&
+        api.contextWindow > 0 &&
+        projected / api.contextWindow >= COMPACT_THRESHOLD
+      ) {
+        const split = splitForCompact(base);
+        if (split) {
+          compactingRef.current = true;
+          setCompacting(true);
+          try {
+            const summary = await clientRef.current!.complete(
+              summarizeMessages(split.older),
+              AbortSignal.timeout(COMPACT_TIMEOUT_MS),
+            );
+            // Switched sessions while the summary was in flight: leave the
+            // old transcript as it is (still uncompacted) instead of
+            // re-committing its history into the new session.
+            if (getActiveSessionId() !== sendSessionId) return;
+            base = applyCompact(base, split, summary);
+            // The old fill died with the summarized messages; the estimate
+            // path takes over until the next server-reported usage.
+            lastUsageRef.current = null;
+            setUsage(null);
+            // Re-commit so the transcript shows the compact marker ahead of
+            // the new message.
+            commitHistory([...base, userMsg]);
+          } catch (e) {
+            ctx.log.warn(
+              `auto-compact failed (continuing uncompacted): ${
+                e instanceof Error ? e.message : String(e)
+              }`,
+            );
+          } finally {
+            compactingRef.current = false;
+            setCompacting(false);
           }
         }
-      },
-      onError: (e) => {
-        if (streamRafRef.current) {
-          cancelAnimationFrame(streamRafRef.current);
-          streamRafRef.current = 0;
-        }
-        if (thinkingRafRef.current) {
-          cancelAnimationFrame(thinkingRafRef.current);
-          thinkingRafRef.current = 0;
-        }
-        setErr(e.message);
-        setStreaming("");
-        setThinking("");
-        isSendingRef.current = false;
-        setSending(false);
-        dismissAsk();
-      },
-      onAbort: () => {
-        // User-cancelled: silent reset, no error banner, queue dropped.
-        if (streamRafRef.current) {
-          cancelAnimationFrame(streamRafRef.current);
-          streamRafRef.current = 0;
-        }
-        if (thinkingRafRef.current) {
-          cancelAnimationFrame(thinkingRafRef.current);
-          thinkingRafRef.current = 0;
-        }
-        setStreaming("");
-        setThinking("");
-        isSendingRef.current = false;
-        setSending(false);
-        dismissAsk();
-      },
-    }, memoryContext);
-  }, [ctx, onStreamStart, onStreamToken, onStreamDone, commitHistory, dismissAsk]);
-
-  const sendText = useCallback(async (text: string, attachments?: PendingAttachment[]) => {
-    if (!text && !(attachments?.length)) return;
-    // While a clarifying question is open, any typed message answers it
-    // instead of starting a new turn.
-    if (pendingAskRef.current) {
-      setInput("");
-      answerAskRef.current(text);
-      return;
-    }
-    if (isSendingRef.current || compactingRef.current) {
-      pendingQueueRef.current.push({ text, attachments });
-      return;
-    }
-    setInput("");
-    // Commit first so the bubble appears instantly; memory + compaction
-    // happen between commit and turn.
-    const prev = historyRef.current;
-    const atts: Msg["attachments"] = attachments?.length
-      ? attachments.map((a) => ({
-          name: a.name,
-          mime: a.mime,
-          size: a.size,
-          dataBase64: a.base64,
-          ...(a.frames?.length ? { frames: a.frames } : {}),
-        }))
-      : undefined;
-    const userMsg: Msg = { role: "user", text, ...(atts ? { attachments: atts } : {}) };
-    const next: Msg[] = [...prev, userMsg];
-    commitHistory(next);
-    // Memory plugin integration (see ./net/memory.ts): the capture event
-    // lands in the memory plugin's vector store, and its recall block for
-    // this message rides in the system prompt. Both degrade to no-ops when
-    // the memory plugin is absent/disabled/unconfigured. Attachment bytes
-    // don't cross the event — just names, so recall knows a file existed.
-    const memoryText = atts?.length
-      ? `${text}${text ? "\n" : ""}[attached: ${atts.map((a) => a.name).join(", ")}]`
-      : text;
-    ctx.events.emit("message", { role: "user", text: memoryText, ts: Date.now() });
-    const memoryContext = await fetchMemoryContext(memoryText);
-    // Auto-compact (net/compact.ts): project this turn's context fill and,
-    // at COMPACT_THRESHOLD of the configured window, summarize older
-    // history first. Any failure just logs — the uncompacted wire still
-    // goes out, chat never blocks on a summary. Attachments count at their
-    // flat per-kind estimates (context.ts), not their base64 length.
-    let base = prev;
-    const attTokens = (atts ?? []).reduce(
-      (k, a) => k + attachmentTokenEstimate(a.mime, a.dataBase64 ?? "", a.frames),
-      0,
-    );
-    const lastIn = lastUsageRef.current?.inputTokens ?? 0;
-    const projected =
-      lastIn > 0
-        ? lastIn + estimateTokens(text) + attTokens
-        : estimateContextTokens(
-            buildWire(base),
-            buildSystemPrompt(persona, memoryContext),
-            memoryContext,
-          ) + estimateTokens(text) + attTokens;
-    if (
-      api.autoCompact &&
-      api.contextWindow > 0 &&
-      projected / api.contextWindow >= COMPACT_THRESHOLD
-    ) {
-      const split = splitForCompact(base);
-      if (split) {
-        compactingRef.current = true;
-        setCompacting(true);
-        try {
-          const summary = await clientRef.current!.complete(
-            summarizeMessages(split.older),
-            AbortSignal.timeout(COMPACT_TIMEOUT_MS),
-          );
-          base = applyCompact(base, split, summary);
-          // The old fill died with the summarized messages; the estimate
-          // path takes over until the next server-reported usage.
-          lastUsageRef.current = null;
-          setUsage(null);
-          // Re-commit so the transcript shows the compact marker ahead of
-          // the new message.
-          commitHistory([...base, userMsg]);
-        } catch (e) {
-          ctx.log.warn(
-            `auto-compact failed (continuing uncompacted): ${
-              e instanceof Error ? e.message : String(e)
-            }`,
-          );
-        } finally {
-          compactingRef.current = false;
-          setCompacting(false);
-        }
       }
-    }
-    await runTurn(buildWire([...base, userMsg]), memoryContext);
-  }, [ctx, api, persona, runTurn, commitHistory]);
+      await runTurn(
+        buildWire([...base, userMsg]),
+        memoryContext,
+        sendSessionId,
+      );
+    },
+    [ctx, api, persona, runTurn, commitHistory],
+  );
 
   /** Read picked/pasted files into pending chips; rejections surface in the
    *  chat error line. Accepted files join whatever is already pending. */
-  const onFilesPicked = useCallback(async (files: File[]) => {
-    if (!files.length) return;
-    const queuedBytes = pending.reduce((n, a) => n + a.base64.length, 0);
-    const { attachments, errors } = await readAttachments(files, queuedBytes);
-    setErr((e) => {
-      const combined = [...(e ? [e] : []), ...errors].join(" · ");
-      return combined || null;
-    });
-    if (attachments.length) setPending((p) => [...p, ...attachments]);
-  }, [pending]);
+  const onFilesPicked = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      const queuedBytes = pending.reduce((n, a) => n + a.base64.length, 0);
+      const { attachments, errors } = await readAttachments(files, queuedBytes);
+      setErr((e) => {
+        const combined = [...(e ? [e] : []), ...errors].join(" · ");
+        return combined || null;
+      });
+      if (attachments.length) setPending((p) => [...p, ...attachments]);
+    },
+    [pending],
+  );
 
   const removePending = useCallback((id: string) => {
     setPending((p) => p.filter((a) => a.id !== id));
@@ -729,85 +891,88 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const sendTextRef = useRef(sendText);
   sendTextRef.current = sendText;
 
-  const startStt = useCallback(async (mode: "manual" | "dormant") => {
-    await sttRef.current?.stop();
-    sttRef.current = null;
-    setLiveText("");
-    const gate = mode === "dormant" ? wakeRef.current : "";
-    const callbacks = {
-      onLive: (text: string) => {
-        if (suppressed()) return;
-        if (gate && !armedRef.current) return;
-        setLiveText(text);
-      },
-      onEnd: async (text: string) => {
-        setLiveText("");
-        if (suppressed()) {
-          sttRef.current?.discardPending();
-          return;
-        }
-        if (!sttRef.current?.shouldSend(text)) return;
-        // A pending clarifying question takes any spoken input as its
-        // answer, bypassing the wake-word gate: the avatar just asked, no
-        // wake word needed.
-        if (pendingAskRef.current) {
-          answerAskRef.current(text);
-          return;
-        }
-        if (!gate) {
-          sendTextRef.current(text);
-          return;
-        }
-        if (armedRef.current) {
-          disarm();
-          sendTextRef.current(text);
-          await startStt("dormant");
-          return;
-        }
-        const { matched, command } = extractWakeCommand(text, gate);
-        if (!matched) return;
-        if (command) {
-          sendTextRef.current(command);
-          await startStt("dormant");
-        } else {
-          arm();
-        }
-      },
-      onError: (e: string) => setErr(e),
-    };
-    // Engine chosen at start time via the STT service so a Voice-tab switch
-    // applies on the next mic session without a restart. No voice plugin =
-    // no recognition; surface it instead of failing silently.
-    const sttServiceInstance = ctx.services.stt();
-    if (!sttServiceInstance) {
-      setErr("STT plugin not installed — speech recognition unavailable");
-      return;
-    }
-    const stt: SttEngine = sttServiceInstance.createEngine(
-      sttProviderRef.current === "cloud" ? "cloud" : "local",
-      callbacks.onLive,
-      callbacks.onEnd,
-      callbacks.onError,
-    );
-    stt.setBargeInListener((energy) => {
-      void energy;
-      if (!bargeInRef.current || !isSendingRef.current) return;
-      const now = Date.now();
-      if (now - speechStartRef.current < 800) return;
-      if (now - lastBargeRef.current < 1200) return;
-      lastBargeRef.current = now;
-      stopRef.current();
-    });
-    sttRef.current = stt;
-    try {
-      setMicActive(true);
-      await stt.start();
-    } catch (e) {
-      setErr(String(e));
-      setMicActive(false);
+  const startStt = useCallback(
+    async (mode: "manual" | "dormant") => {
+      await sttRef.current?.stop();
       sttRef.current = null;
-    }
-  }, [ctx, arm, disarm, suppressed]);
+      setLiveText("");
+      const gate = mode === "dormant" ? wakeRef.current : "";
+      const callbacks = {
+        onLive: (text: string) => {
+          if (suppressed()) return;
+          if (gate && !armedRef.current) return;
+          setLiveText(text);
+        },
+        onEnd: async (text: string) => {
+          setLiveText("");
+          if (suppressed()) {
+            sttRef.current?.discardPending();
+            return;
+          }
+          if (!sttRef.current?.shouldSend(text)) return;
+          // A pending clarifying question takes any spoken input as its
+          // answer, bypassing the wake-word gate: the avatar just asked, no
+          // wake word needed.
+          if (pendingAskRef.current) {
+            answerAskRef.current(text);
+            return;
+          }
+          if (!gate) {
+            sendTextRef.current(text);
+            return;
+          }
+          if (armedRef.current) {
+            disarm();
+            sendTextRef.current(text);
+            await startStt("dormant");
+            return;
+          }
+          const { matched, command } = extractWakeCommand(text, gate);
+          if (!matched) return;
+          if (command) {
+            sendTextRef.current(command);
+            await startStt("dormant");
+          } else {
+            arm();
+          }
+        },
+        onError: (e: string) => setErr(e),
+      };
+      // Engine chosen at start time via the STT service so a Voice-tab switch
+      // applies on the next mic session without a restart. No voice plugin =
+      // no recognition; surface it instead of failing silently.
+      const sttServiceInstance = ctx.services.stt();
+      if (!sttServiceInstance) {
+        setErr("STT plugin not installed — speech recognition unavailable");
+        return;
+      }
+      const stt: SttEngine = sttServiceInstance.createEngine(
+        sttProviderRef.current === "cloud" ? "cloud" : "local",
+        callbacks.onLive,
+        callbacks.onEnd,
+        callbacks.onError,
+      );
+      stt.setBargeInListener((energy) => {
+        void energy;
+        if (!bargeInRef.current || !isSendingRef.current) return;
+        const now = Date.now();
+        if (now - speechStartRef.current < 800) return;
+        if (now - lastBargeRef.current < 1200) return;
+        lastBargeRef.current = now;
+        stopRef.current();
+      });
+      sttRef.current = stt;
+      try {
+        setMicActive(true);
+        await stt.start();
+      } catch (e) {
+        setErr(String(e));
+        setMicActive(false);
+        sttRef.current = null;
+      }
+    },
+    [ctx, arm, disarm, suppressed],
+  );
 
   useEffect(() => {
     disarm();
@@ -824,7 +989,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     // Respect an explicit user stop; the mic toggle re-enables dormant mode.
     if (micUserOffRef.current) return;
     startStt("dormant");
-    return () => { sttRef.current?.stop(); sttRef.current = null; };
+    return () => {
+      sttRef.current?.stop();
+      sttRef.current = null;
+    };
   }, [wakeWord, startStt, disarm, unloadSttIfIdle]);
 
   const toggleMic = useCallback(async () => {
@@ -1007,11 +1175,37 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       : 0;
   const ctxWarn = ctxPct >= 60;
   const ctxHot = ctxPct >= Math.round(COMPACT_THRESHOLD * 100);
+  // Picker button label: the active session's title, "Chat" with none.
+  const activeTitle =
+    sessions.find((s) => s.id === activeSessionId)?.title ?? "Chat";
 
   return (
     <div className="cp-root" ref={rootRef}>
       <div className="cp-head">
-        <span className="cp-head-title">Chat</span>
+        <button
+          type="button"
+          className="cp-head-title cp-sess-btn"
+          onClick={() => setSessionsOpen((o) => !o)}
+          title="Chat sessions"
+          aria-label="Chat sessions"
+          aria-expanded={sessionsOpen}
+        >
+          <span className="cp-sess-btn-label">{activeTitle}</span>
+          <svg
+            className="cp-sess-chevron"
+            width="9"
+            height="9"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
         {history.length > 0 && (
           <span className="cp-head-count">{history.length}</span>
         )}
@@ -1029,25 +1223,68 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         <span className="cp-head-spacer" />
         <button
           className="cp-clear"
-          onClick={() => setConfirmClear(true)}
-          disabled={sending || !history.length}
-          title="Clear chat history"
-          aria-label="Clear chat history"
+          onClick={startNewSession}
+          title="New chat"
+          aria-label="New chat"
         >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 5v14" />
+            <path d="M5 12h14" />
+          </svg>
+        </button>
+        <button
+          className="cp-clear"
+          onClick={() => requestDeleteSession(activeSessionId ?? "")}
+          disabled={sending || !activeSessionId}
+          title="Delete this chat"
+          aria-label="Delete this chat"
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
             <path d="M3 6h18" />
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
             <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
           </svg>
         </button>
       </div>
-      {confirmClear && (
+      {sessionsOpen && (
+        <SessionList
+          sessions={sessions}
+          activeId={activeSessionId}
+          onNew={startNewSession}
+          onSwitch={switchSession}
+          onDelete={requestDeleteSession}
+          onClose={() => setSessionsOpen(false)}
+        />
+      )}
+      {confirmDeleteId && (
         <ConfirmModal
-          title="Clear chat?"
-          message="Delete the whole conversation? This cannot be undone."
-          confirmLabel="Clear"
-          onClose={() => setConfirmClear(false)}
-          onConfirm={clearHistory}
+          title="Delete chat?"
+          message="Delete this conversation and its history? This cannot be undone."
+          confirmLabel="Delete"
+          onClose={() => setConfirmDeleteId(null)}
+          onConfirm={() => {
+            if (confirmDeleteId) deleteSessionNow(confirmDeleteId);
+          }}
         />
       )}
       <div className="cp-msgs" ref={msgsRef}>
@@ -1058,7 +1295,12 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
               are no longer sent
             </div>
           ) : (
-            <MessageBubble key={i} role={m.role} text={displayTagged(ctx, m.text)} attachments={m.attachments} />
+            <MessageBubble
+              key={i}
+              role={m.role}
+              text={displayTagged(ctx, m.text)}
+              attachments={m.attachments}
+            />
           ),
         )}
         {sending && !streaming && !thinking && (
@@ -1082,14 +1324,20 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
                 <span className="cp-think-dot" key="dot" />
                 {streaming ? "reasoned" : "thinking"}
               </div>
-              <div className={`cp-think-text${streaming ? "" : " cp-bubble-streaming"}`}>
+              <div
+                className={`cp-think-text${streaming ? "" : " cp-bubble-streaming"}`}
+              >
                 {thinking.length > 600 ? `…${thinking.slice(-600)}` : thinking}
               </div>
             </div>
           </div>
         )}
         {streaming && (
-          <MessageBubble role="assistant" text={displayTagged(ctx, streaming)} streaming />
+          <MessageBubble
+            role="assistant"
+            text={displayTagged(ctx, streaming)}
+            streaming
+          />
         )}
         {liveText && (
           <div className="cp-live">
@@ -1123,7 +1371,11 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           <div className="cp-ask-hint">
             type or say your answer
             {pendingAsk.options?.length ? " — or tap a choice" : ""} ·{" "}
-            <button key="skip" className="cp-ask-skip" onClick={() => answerAsk("")}>
+            <button
+              key="skip"
+              className="cp-ask-skip"
+              onClick={() => answerAsk("")}
+            >
               skip
             </button>
           </div>

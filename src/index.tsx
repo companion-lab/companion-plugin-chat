@@ -38,8 +38,10 @@ export default definePlugin((ctx: PluginContext) => {
   // migrations (localStorage api/persona → ctx.storage, legacy global
   // "api-key" keychain account → ctx.secrets "api").
   initChatSettings(ctx);
-  // Chat transcript store (ctx.storage "chatHistory", one-time migration
-  // from the host's localStorage "companion:chat-history").
+  // Chat transcript store: multiple sessions (ctx.storage "chatSessions" +
+  // one "chatSession:{id}" transcript each), one-time migration from the
+  // legacy single-transcript keys ("chatHistory" / the host's localStorage
+  // "companion:chat-history").
   initChatHistory(ctx);
 
   // Chat box show/hide as a context-menu item on the avatar window (the old

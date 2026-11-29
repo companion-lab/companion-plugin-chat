@@ -193,12 +193,6 @@ const CHAT_CSS = `/* Confirm modal + buttons for the main window. It loads no ot
   transition: box-shadow 0.2s ease;
 }
 
-.cp-root:hover {
-  box-shadow:
-    inset 0 0 0 1px rgba(143, 157, 255, 0.22),
-    0 8px 24px rgba(5, 8, 16, 0.45);
-}
-
 .cp-head {
   display: flex;
   align-items: center;
@@ -221,6 +215,178 @@ const CHAT_CSS = `/* Confirm modal + buttons for the main window. It loads no ot
 
 .cp-head-spacer {
   flex: 1;
+}
+
+/* Session switcher: header button (opens the picker) + popover (SessionList.tsx).
+   The button restyles the old .cp-head-title span look — buttons need their
+   own font reset. */
+.cp-sess-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 150px;
+  min-width: 0;
+  padding: 2px 5px;
+  margin-left: -5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+  text-transform: uppercase;
+  color: rgba(154, 166, 209, 0.8);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.cp-sess-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #c6cdf0;
+}
+
+.cp-sess-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-sess-chevron {
+  flex: none;
+  opacity: 0.7;
+}
+
+.cp-sess-pop {
+  position: absolute;
+  top: 36px;
+  left: 12px;
+  right: 12px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 18, 30, 0.97);
+  border: 1px solid rgba(143, 157, 255, 0.18);
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: 0 12px 32px rgba(5, 8, 16, 0.5);
+}
+
+.cp-sess-new {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: #c6cdf0;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.cp-sess-new:hover {
+  background: rgba(143, 157, 255, 0.14);
+}
+
+.cp-sess-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cp-sess-list {
+  overflow-y: auto;
+  max-height: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cp-sess-row {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.cp-sess-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.cp-sess-row-active {
+  background: rgba(143, 157, 255, 0.12);
+}
+
+.cp-sess-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 4px 7px 9px;
+  border: none;
+  border-radius: 8px 0 0 8px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  color: #edf0fb;
+  cursor: pointer;
+}
+
+/* Active-session dot: invisible on the other rows. */
+.cp-sess-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.cp-sess-row-active .cp-sess-dot {
+  background: #8f9dff;
+}
+
+.cp-sess-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-sess-time {
+  flex: none;
+  font-size: 10px;
+  color: #5d6789;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-sess-del {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #5d6789;
+  opacity: 0.55;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.cp-sess-del:hover {
+  background: rgba(255, 125, 151, 0.14);
+  color: #ff7d97;
+  opacity: 1;
 }
 
 /* Context usage chip (auto-compact indicator) */
