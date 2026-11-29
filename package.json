@@ -1,6 +1,6 @@
 {
   "name": "companion-plugin-chat",
-  "version": "0.6.0",
+  "version": "0.7.3",
   "private": true,
   "description": "chat feature plugin for the Companion app.",
   "author": "Companion Lab",
