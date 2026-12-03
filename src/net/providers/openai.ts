@@ -12,6 +12,11 @@ import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
   MCP_MAX_TEXT_STEPS,
+  type ToolAttempt,
+  isTerminalToolStep,
+  prepareToolBatch,
+  assertToolDispatchActive,
+  assertToolRetryBudget,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
@@ -32,7 +37,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream } from "../fetch";
+import { doFetch, canStream, responseIsJson } from "../fetch";
 import { openAIToolResultContent, openAIToolResultSplit, openAIMediaParts, openAIAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import {
   readSse,
@@ -103,10 +108,11 @@ export class OpenAIProvider implements Provider {
     // oldest one (the wire carries up to 30 turns of history — see
     // lastUserText). Feeds the tool-result pinning and taskLooksComplete.
     const goal = lastUserText(convo);
-    const callsSoFar: Array<{ qualified: string; args: unknown }> = [];
+    const callsSoFar: ToolAttempt[] = [];
     // Consecutive text-only steps nudged without progress (see
     // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
     let textOnlySteps = 0;
+    let retries = 0;
     // Context-fill detection (net/compact.ts): the last request is the
     // largest (the tool loop only appends), so its input tokens are the
     // number that matters. Kept across steps, reported on the final result.
@@ -120,7 +126,8 @@ export class OpenAIProvider implements Provider {
     let replyToolDisabled = false;
 
     for (let step = 0; step <= MCP_MAX_STEPS; step++) {
-      const lastStep = step === MCP_MAX_STEPS;
+      assertToolDispatchActive(signal);
+      const lastStep = isTerminalToolStep(step, callsSoFar.length);
       const wantStream = !streamDisabled;
       const body: Record<string, unknown> = {
         model: this.cfg.model,
@@ -159,6 +166,7 @@ export class OpenAIProvider implements Provider {
             `[llm] media parts rejected (HTTP ${res.status}), retrying with media stripped${t ? `: ${t.slice(0, 160)}` : ""}`,
           );
           stripConvoMedia(convo, serverRejectionReason(t));
+          assertToolRetryBudget(retries++);
           step--;
           continue;
         }
@@ -173,6 +181,7 @@ export class OpenAIProvider implements Provider {
             `[llm] streaming rejected (HTTP ${res.status}), retrying non-stream`,
           );
           streamDisabled = true;
+          assertToolRetryBudget(retries++);
           step--;
           continue;
         }
@@ -186,12 +195,19 @@ export class OpenAIProvider implements Provider {
             `[llm] forced ${carrier} rejected (HTTP ${res.status}), retrying without tool_choice`,
           );
           replyToolDisabled = true;
+          assertToolRetryBudget(retries++);
           step--;
           continue;
         }
         throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
       }
 
+      if (wantStream && !canStream(res) && !responseIsJson(res)) {
+        streamDisabled = true;
+        assertToolRetryBudget(retries++);
+        step--;
+        continue;
+      }
       const st = { emitted: "" };
       let content = "";
       let calls: McpNativeCall[] = [];
@@ -199,7 +215,7 @@ export class OpenAIProvider implements Provider {
       // reply fields already fired mid-stream.
       const tags = new StructuredStream(kinds);
 
-      if (wantStream && canStream(res)) {
+      if (wantStream && canStream(res) && !responseIsJson(res)) {
         const acc = openAiDeltaState();
         let seen = 0;
         let seenReasoning = 0;
@@ -242,6 +258,7 @@ export class OpenAIProvider implements Provider {
           console.warn("[llm] no SSE frames from server, retrying non-stream");
           await res.body?.cancel().catch(() => {});
           streamDisabled = true;
+          assertToolRetryBudget(retries++);
           step--;
           continue;
         }
@@ -313,10 +330,11 @@ export class OpenAIProvider implements Provider {
         }
         emitFinalText(content, st, onToken, kinds);
         calls =
-          !lastStep && Array.isArray(msg?.tool_calls)
+          Array.isArray(msg?.tool_calls)
             ? msg.tool_calls
                 .filter(
                   (tc: any) =>
+                    !(lastStep && tc?.function?.name === carrier) &&
                     tc?.type === "function" &&
                     typeof tc?.function?.name === "string",
                 )
@@ -328,6 +346,7 @@ export class OpenAIProvider implements Provider {
             : [];
       }
 
+      if (lastStep) prepareToolBatch(calls, callsSoFar, signal, true);
       if (!calls.length) {
         // Model answered in text: try keyword fallback before giving up
         // (small local models often acknowledge tools but don't emit tool_calls).
@@ -344,9 +363,12 @@ export class OpenAIProvider implements Provider {
             console.log(
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
+            prepareToolBatch([fb], callsSoFar, signal);
+            assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
+            callsSoFar[callsSoFar.length - 1].resultReceived = true;
             convo.push({ role: "assistant", content: content || "" });
             convo.push({
               role: "user",
@@ -387,7 +409,7 @@ export class OpenAIProvider implements Provider {
           usage: lastUsage,
         };
       }
-      calls = dropDuplicateAlarms(calls, callsSoFar);
+      calls = prepareToolBatch(calls, callsSoFar, signal, lastStep);
       if (!calls.length && !lastStep) {
         // Everything this step produced was a duplicate alarm create.
         // Tell the model the alarm already exists instead of looping.
@@ -401,13 +423,7 @@ export class OpenAIProvider implements Provider {
         });
         continue;
       }
-      // Progress: real calls are about to run, so the text-only nudge
-      // counter starts over.
       textOnlySteps = 0;
-      for (const c of calls) {
-        console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
-        callsSoFar.push({ qualified: c.qualified, args: c.args });
-      }
       convo.push({
         role: "assistant",
         content: content || "",
@@ -418,7 +434,10 @@ export class OpenAIProvider implements Provider {
         })),
       });
       for (const c of calls) {
+        assertToolDispatchActive(signal);
+        callsSoFar.push({ qualified: c.qualified, args: c.args });
         const output = await execMcpCall(c.qualified, c.args, signal);
+        callsSoFar[callsSoFar.length - 1].resultReceived = true;
         // Tool messages must stay string-only on official OpenAI (and most
         // compatible servers), so media rides in a following user message.
         const { toolContent, media } = openAIToolResultSplit(c.qualified, output, goal);
