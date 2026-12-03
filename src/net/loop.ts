@@ -6,7 +6,64 @@ import type { ChatMessage } from "./protocol";
 import type { McpWireTool } from "./types";
 import { ASK_USER_QUALIFIED } from "./ask-user";
 
-export const MCP_MAX_STEPS = Number.POSITIVE_INFINITY;
+export const MCP_MAX_STEPS = 8;
+export const MCP_MAX_TOOL_CALLS = 16;
+export const MCP_MAX_RETRIES = 8;
+
+export function assertToolRetryBudget(retries: number): void {
+  if (retries >= MCP_MAX_RETRIES) {
+    throw new Error("Tool retry budget exhausted");
+  }
+}
+
+export function assertToolStepBudget(step: number): void {
+  if (step > MCP_MAX_STEPS) {
+    throw new Error("Tool loop step budget exhausted");
+  }
+}
+
+export function assertToolCallBudget(calls: number): void {
+  if (calls >= MCP_MAX_TOOL_CALLS) {
+    throw new Error("Tool call budget exhausted");
+  }
+}
+
+export type ToolAttempt = { qualified: string; args: unknown; resultReceived?: boolean };
+export class ToolBudgetError extends Error {
+  readonly attempts: Array<{ qualified: string; resultReceived: boolean }>;
+  constructor(reason: string, previous: ToolAttempt[]) {
+    super(`${reason}: ${previous.length} tool invocations attempted; ${previous.filter(c => c.resultReceived).length} returned results (not success confirmation); no additional tool dispatched`);
+    this.name = "ToolBudgetError";
+    this.attempts = previous.map(c => ({ qualified: c.qualified, resultReceived: !!c.resultReceived }));
+  }
+}
+
+/** Eight action-bearing iterations plus one synthesis-only iteration.
+ * Call exhaustion may enter synthesis earlier. Never dispatch on that step. */
+export function isTerminalToolStep(step: number, attempted: number): boolean {
+  assertToolStepBudget(step);
+  return step === MCP_MAX_STEPS || attempted === MCP_MAX_TOOL_CALLS;
+}
+
+export function assertToolDispatchActive(signal: AbortSignal): void {
+  if (signal.aborted) throw new DOMException("Turn aborted", "AbortError");
+}
+
+/** Reserve the entire deduplicated batch before any invocation. Accounting
+ * is attempted invocations, not a claim that the requested action succeeded. */
+export function prepareToolBatch<T extends { qualified: string; args: unknown }>(
+  calls: T[], previous: ToolAttempt[],
+  signal: AbortSignal, terminal = false,
+): T[] {
+  assertToolDispatchActive(signal);
+  if (terminal && calls.length) {
+    throw new ToolBudgetError("Tool action budget exhausted", previous);
+  }
+  const eligible = dropDuplicateAlarms(calls, previous);
+  if (previous.length + eligible.length > MCP_MAX_TOOL_CALLS)
+    throw new ToolBudgetError("Tool call budget exhausted", previous);
+  return eligible;
+}
 
 // Consecutive text-only steps with the task still incomplete that get a
 // "call the next tool" nudge; after the last one the providers accept the
