@@ -18,6 +18,11 @@ import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
   MCP_MAX_TEXT_STEPS,
+  type ToolAttempt,
+  isTerminalToolStep,
+  prepareToolBatch,
+  assertToolDispatchActive,
+  assertToolRetryBudget,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
@@ -36,7 +41,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsJson, throwIfHttpError } from "../fetch";
 import { anthropicToolResultBlocks, anthropicAttachmentBlocks, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse, extractPartialText } from "../sse";
 
@@ -107,16 +112,24 @@ export class AnthropicProvider implements Provider {
     // oldest one (the wire carries up to 30 turns of history — see
     // lastUserText). Feeds the tool-result pinning and taskLooksComplete.
     const goal = lastUserText(convo);
-    const callsSoFar: Array<{ qualified: string; args: unknown }> = [];
+    const callsSoFar: ToolAttempt[] = [];
     // Consecutive text-only steps nudged without progress (see
     // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
     let textOnlySteps = 0;
+    let retries = 0;
+    let streamDisabled = false;
+    let replyToolDisabled = false;
     // Context-fill detection (net/compact.ts): see openai.ts. Anthropic puts
     // input tokens on message_start and cumulative output tokens on
     // message_delta.
     let lastUsage: ProviderUsage | undefined;
 
     for (let step = 0; step <= MCP_MAX_STEPS; step++) {
+      assertToolDispatchActive(signal);
+      const lastStep = isTerminalToolStep(step, callsSoFar.length);
+      const availableTools = lastStep
+        ? (reply && !replyToolDisabled ? anthropicTools.filter((t) => t.name === carrier) : [])
+        : anthropicTools;
       const body = {
         model: this.cfg.model,
         max_tokens: 1024,
@@ -124,12 +137,13 @@ export class AnthropicProvider implements Provider {
           ? { system: step === 0 && hint ? `${sysBase}${hint}` : sysBase }
           : {}),
         messages: convo,
-        stream: true,
-        tools: anthropicTools,
-        tool_choice:
-          step === MCP_MAX_STEPS && reply
+        stream: !streamDisabled,
+        ...(availableTools.length ? {
+          tools: availableTools,
+          tool_choice: lastStep && reply && !replyToolDisabled
             ? { type: "tool", name: carrier }
             : { type: "auto" },
+        } : {}),
       };
 
       const res = await doFetch(`${base}/v1/messages`, {
@@ -148,22 +162,34 @@ export class AnthropicProvider implements Provider {
             `[llm] media blocks rejected (HTTP ${res.status}), retrying with media stripped${t ? `: ${t.slice(0, 160)}` : ""}`,
           );
           stripConvoMedia(convo, serverRejectionReason(t));
+          assertToolRetryBudget(retries++);
+          step--;
+          continue;
+        }
+        if (!streamDisabled && [400, 404, 422, 501].includes(res.status)) {
+          streamDisabled = true;
+          assertToolRetryBudget(retries++);
+          step--;
+          continue;
+        }
+        if (lastStep && reply && !replyToolDisabled && (res.status === 400 || res.status === 422)) {
+          replyToolDisabled = true;
+          assertToolRetryBudget(retries++);
           step--;
           continue;
         }
         await throwIfHttpError(res);
       }
-      if (!canStream(res)) {
-        const nr = await this.chatNonStream(
-          body,
-          headers,
-          signal,
-          carrier,
-          kinds,
-          (u) => { lastUsage = u; },
-        );
-        return { ...nr, usage: lastUsage };
+      const jsonBody = responseIsJson(res);
+      if (!canStream(res) && !jsonBody && !streamDisabled) {
+        // Retry the same bounded step on the actual non-stream endpoint;
+        // never force a final reply or bypass the ordinary tool parser.
+        streamDisabled = true;
+        assertToolRetryBudget(retries++);
+        step--;
+        continue;
       }
+      const jsonResponse = (jsonBody || streamDisabled) ? await res.json() : null;
       type Block = {
         kind: "avatar" | "mcp" | "text" | "thinking";
         id: string;
@@ -175,7 +201,7 @@ export class AnthropicProvider implements Provider {
       const st = { emitted: "" };
       let stepIn = 0;
       let stepOut = 0;
-      await readSse(res, signal, (data) => {
+      const consume = (data: string) => {
         let chunk: any;
         try {
           chunk = JSON.parse(data);
@@ -225,7 +251,22 @@ export class AnthropicProvider implements Provider {
             if (b.kind === "text") emitDiff(b.text, st, onToken);
           }
         }
-      });
+      };
+      if (jsonResponse) {
+        stepIn = Number(jsonResponse.usage?.input_tokens) || 0;
+        stepOut = Number(jsonResponse.usage?.output_tokens) || 0;
+        for (const [index, b] of (jsonResponse.content ?? []).entries()) {
+          consume(JSON.stringify({ type: "content_block_start", index, content_block: b }));
+          const delta = b.type === "tool_use"
+            ? { type: "input_json_delta", partial_json: JSON.stringify(b.input ?? {}) }
+            : b.type === "thinking"
+              ? { type: "thinking_delta", thinking: b.thinking ?? "" }
+              : { type: "text_delta", text: b.text ?? "" };
+          consume(JSON.stringify({ type: "content_block_delta", index, delta }));
+        }
+      } else {
+        await readSse(res, signal, consume);
+      }
       if (stepIn || stepOut) {
         lastUsage = {
           // A server that omits input tokens keeps the previous turn's
@@ -262,6 +303,7 @@ export class AnthropicProvider implements Provider {
       emitFinalText(avatarJson, st, onToken, kinds);
       const replyText =
         extractPartialText(avatarJson) ||
+        ordered.filter((b) => b.kind === "text").map((b) => b.text).join("") ||
         (() => {
           try {
             return finalReplyResult(avatarJson || "{}", kinds).text;
@@ -269,8 +311,9 @@ export class AnthropicProvider implements Provider {
             return "";
           }
         })();
-      if (!mcpCalls.length || step === MCP_MAX_STEPS) {
-        if (!mcpCalls.length && step < MCP_MAX_STEPS && mcpArmed) {
+      if (lastStep) prepareToolBatch(mcpCalls, callsSoFar, signal, true);
+      if (!mcpCalls.length) {
+        if (!mcpCalls.length && !lastStep && mcpArmed) {
           // The model's step text (plain text blocks + the reply shape's
           // text) — the fallback checks whether it was itself a question.
           const stepText =
@@ -292,9 +335,12 @@ export class AnthropicProvider implements Provider {
             console.log(
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
+            prepareToolBatch([fb], callsSoFar, signal);
+            assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
+            callsSoFar[callsSoFar.length - 1].resultReceived = true;
             convo.push({
               role: "assistant",
               content: replyText || avatarJson,
@@ -348,9 +394,9 @@ export class AnthropicProvider implements Provider {
         };
       }
       const freshIds = new Set(
-        dropDuplicateAlarms(mcpCalls, callsSoFar).map((c) => c.id),
+        prepareToolBatch(mcpCalls, callsSoFar, signal, lastStep).map((c) => c.id),
       );
-      if (!freshIds.size && step < MCP_MAX_STEPS) {
+      if (!freshIds.size && !lastStep) {
         console.log(
           `[mcp] step ${step + 1}: only duplicate alarm calls, nudging to reply`,
         );
@@ -410,8 +456,10 @@ export class AnthropicProvider implements Provider {
       const results: any[] = [];
       for (const c of freshCalls) {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
+        assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
         const output = await execMcpCall(c.qualified, c.args, signal);
+        callsSoFar[callsSoFar.length - 1].resultReceived = true;
         results.push({
           type: "tool_result",
           tool_use_id: c.id,
@@ -421,51 +469,6 @@ export class AnthropicProvider implements Provider {
       convo.push({ role: "user", content: results });
     }
     throw new Error("mcp loop exhausted");
-  }
-
-  private async chatNonStream(
-    body: Record<string, unknown>,
-    headers: Record<string, string>,
-    signal: AbortSignal,
-    carrier: string,
-    kinds: string[],
-    onUsage?: (u: ProviderUsage) => void,
-  ): Promise<ProviderResult> {
-    const base = this.cfg.url.replace(/\/+$/, "").replace(/\/v1$/, "");
-    const norm = {
-      ...body,
-      stream: false,
-      tool_choice: { type: "tool", name: carrier },
-    };
-    const res = await doFetch(`${base}/v1/messages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(norm),
-      signal,
-    });
-    await throwIfHttpError(res);
-    const raw = await res.json();
-    if (
-      raw?.usage &&
-      typeof raw.usage === "object" &&
-      Number.isFinite(raw.usage.input_tokens)
-    ) {
-      onUsage?.({
-        inputTokens: Number(raw.usage.input_tokens),
-        outputTokens: Number(raw.usage.output_tokens) || 0,
-      });
-    }
-    const carrierCall = raw?.content?.find(
-      (b: any) => b.type === "tool_use" && b.name === carrier,
-    );
-    const json = carrierCall?.input ?? "{}";
-    return {
-      ...finalReplyResult(
-        typeof json === "string" ? json : JSON.stringify(json),
-        kinds,
-      ),
-      mcpCalls: [],
-    };
   }
 
   /** Plain completion for history compaction (net/compact.ts): no tools, no
