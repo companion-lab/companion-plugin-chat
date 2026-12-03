@@ -18,6 +18,11 @@ import { askUserTool } from "../ask-user";
 import {
   MCP_MAX_STEPS,
   MCP_MAX_TEXT_STEPS,
+  type ToolAttempt,
+  isTerminalToolStep,
+  prepareToolBatch,
+  assertToolDispatchActive,
+  assertToolRetryBudget,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
@@ -35,7 +40,7 @@ import {
   toGeminiSchema,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsJson, throwIfHttpError } from "../fetch";
 import { geminiToolResultParts, geminiAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse } from "../sse";
 
@@ -89,15 +94,20 @@ export class GeminiProvider implements Provider {
     // oldest one (the wire carries up to 30 turns of history — see
     // lastUserText, which reads Gemini's parts shape directly).
     const goal = lastUserText(contents);
-    const callsSoFar: Array<{ qualified: string; args: unknown }> = [];
+    const callsSoFar: ToolAttempt[] = [];
     // Consecutive text-only steps nudged without progress (see
     // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
     let textOnlySteps = 0;
+    let retries = 0;
+    let streamDisabled = false;
+    let replySchemaDisabled = false;
     // Context-fill detection (net/compact.ts): see openai.ts. Gemini reports
     // cumulative usageMetadata on every chunk.
     let lastUsage: ProviderUsage | undefined;
 
     for (let step = 0; step <= MCP_MAX_STEPS; step++) {
+      assertToolDispatchActive(signal);
+      const lastStep = isTerminalToolStep(step, callsSoFar.length);
       const body: Record<string, unknown> = {
         ...(typeof sysBase === "string"
           ? {
@@ -110,12 +120,12 @@ export class GeminiProvider implements Provider {
             }
           : {}),
         contents,
-        ...(declarations.length
+        ...(!lastStep && declarations.length
           ? { tools: [{ functionDeclarations: declarations }] }
           : {}),
         // Structured output on every step so the reply always parses (only
         // with a reply contribution; plain chat keeps free-form text).
-        ...(reply
+        ...(reply && !replySchemaDisabled
           ? {
               generationConfig: {
                 responseMimeType: "application/json",
@@ -125,7 +135,7 @@ export class GeminiProvider implements Provider {
           : {}),
       };
 
-      const streamUrl = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:streamGenerateContent?alt=sse&key=${key}`;
+      const streamUrl = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:${streamDisabled ? "generateContent?" : "streamGenerateContent?alt=sse&"}key=${key}`;
       const res = await doFetch(streamUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -142,15 +152,34 @@ export class GeminiProvider implements Provider {
             `[llm] media parts rejected (HTTP ${res.status}), retrying with media stripped${t ? `: ${t.slice(0, 160)}` : ""}`,
           );
           stripConvoMedia(contents, serverRejectionReason(t));
+          assertToolRetryBudget(retries++);
+          step--;
+          continue;
+        }
+        if (!streamDisabled && [400, 404, 422, 501].includes(res.status)) {
+          streamDisabled = true;
+          assertToolRetryBudget(retries++);
+          step--;
+          continue;
+        }
+        if (lastStep && reply && !replySchemaDisabled && (res.status === 400 || res.status === 422)) {
+          replySchemaDisabled = true;
+          assertToolRetryBudget(retries++);
           step--;
           continue;
         }
         await throwIfHttpError(res);
       }
-      if (!canStream(res)) {
-        const nr = await this.chatNonStream(body, signal, kinds, (u) => { lastUsage = u; });
-        return { ...nr, usage: lastUsage };
+      const jsonBody = responseIsJson(res);
+      if (!canStream(res) && !jsonBody && !streamDisabled) {
+        // Retry the same bounded step on the actual non-stream endpoint;
+        // never force a final reply or bypass the ordinary tool parser.
+        streamDisabled = true;
+        assertToolRetryBudget(retries++);
+        step--;
+        continue;
       }
+      const jsonResponse = (jsonBody || streamDisabled) ? await res.json() : null;
       let accText = "";
       // Thought summaries stream as their own parts; keep them out of the
       // reply text (they must not reach TTS or the final reply parse).
@@ -161,7 +190,7 @@ export class GeminiProvider implements Provider {
       const st = { emitted: "" };
       let stepIn = 0;
       let stepOut = 0;
-      await readSse(res, signal, (data) => {
+      const consume = (data: string) => {
         let chunk: any;
         try {
           chunk = JSON.parse(data);
@@ -201,7 +230,9 @@ export class GeminiProvider implements Provider {
             });
           }
         }
-      });
+      };
+      if (jsonResponse) consume(JSON.stringify(jsonResponse));
+      else await readSse(res, signal, consume);
       emitFinalText(accText, st, onToken, kinds);
       if (stepIn || stepOut) {
         lastUsage = {
@@ -209,8 +240,9 @@ export class GeminiProvider implements Provider {
           outputTokens: stepOut || lastUsage?.outputTokens || 0,
         };
       }
-      if (!mcpCalls.length || step === MCP_MAX_STEPS) {
-        if (!mcpCalls.length && step < MCP_MAX_STEPS && mcpArmed) {
+      if (lastStep) prepareToolBatch(mcpCalls, callsSoFar, signal, true);
+      if (!mcpCalls.length) {
+        if (!mcpCalls.length && !lastStep && mcpArmed) {
           const fbRaw = keywordFallback(
             lastUserText(contents),
             mcpTools,
@@ -223,9 +255,12 @@ export class GeminiProvider implements Provider {
             console.log(
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
+            prepareToolBatch([fb], callsSoFar, signal);
+            assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
+            callsSoFar[callsSoFar.length - 1].resultReceived = true;
             contents = [
               ...contents,
               { role: "model", parts: [{ text: accText }] },
@@ -282,8 +317,8 @@ export class GeminiProvider implements Provider {
           usage: lastUsage,
         };
       }
-      const freshCalls = dropDuplicateAlarms(mcpCalls, callsSoFar);
-      if (!freshCalls.length && step < MCP_MAX_STEPS) {
+      const freshCalls = prepareToolBatch(mcpCalls, callsSoFar, signal, lastStep);
+      if (!freshCalls.length && !lastStep) {
         console.log(
           `[mcp] step ${step + 1}: only duplicate alarm calls, nudging to reply`,
         );
@@ -311,8 +346,10 @@ export class GeminiProvider implements Provider {
       textOnlySteps = 0;
       for (const c of freshCalls) {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
+        assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
         const output = await execMcpCall(c.qualified, c.args, signal);
+        callsSoFar[callsSoFar.length - 1].resultReceived = true;
         contents = [
           ...contents,
           {
@@ -323,33 +360,6 @@ export class GeminiProvider implements Provider {
       }
     }
     throw new Error("mcp loop exhausted");
-  }
-
-  private async chatNonStream(
-    body: Record<string, unknown>,
-    signal: AbortSignal,
-    kinds: string[],
-    onUsage?: (u: ProviderUsage) => void,
-  ): Promise<ProviderResult> {
-    const base = this.cfg.url.replace(/\/+$/, "").replace(/\/v1(beta)?$/, "");
-    const url = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:generateContent?key=${encodeURIComponent(this.cfg.apiKey)}`;
-    const res = await doFetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
-    await throwIfHttpError(res);
-    const raw = await res.json();
-    const um = raw?.usageMetadata;
-    if (um && typeof um === "object" && Number.isFinite(Number(um.promptTokenCount))) {
-      onUsage?.({
-        inputTokens: Number(um.promptTokenCount),
-        outputTokens: Number(um.candidatesTokenCount) || 0,
-      });
-    }
-    const text = raw?.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
-    return { ...finalReplyResult(text, kinds), mcpCalls: [] };
   }
 
   /** Plain completion for history compaction (net/compact.ts): no tools, no
