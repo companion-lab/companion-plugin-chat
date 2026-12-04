@@ -36,7 +36,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsJson, assertSseReadable } from "../fetch";
+import { doFetch, canStream, responseIsEventStream, assertSseReadable } from "../fetch";
 import { openAIToolResultContent, openAIToolResultSplit, openAIMediaParts, openAIAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import {
   readSse,
@@ -208,7 +208,7 @@ export class OpenAIProvider implements Provider {
         throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
       }
 
-      if (wantStream && !canStream(res) && !responseIsJson(res)) {
+      if (wantStream && !canStream(res) && responseIsEventStream(res)) {
         streamDisabled = true;
         if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
         step--;
@@ -222,7 +222,7 @@ export class OpenAIProvider implements Provider {
       // reply fields already fired mid-stream.
       const tags = new StructuredStream(kinds);
 
-      if (canStream(res) && !responseIsJson(res)) {
+      if (responseIsEventStream(res)) {
         const acc = openAiDeltaState();
         let seen = 0;
         let seenReasoning = 0;
@@ -500,7 +500,7 @@ export class OpenAIProvider implements Provider {
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
     }
     assertSseReadable(res, canStream(res));
-    if (canStream(res) && !responseIsJson(res)) {
+    if (responseIsEventStream(res)) {
       const acc = openAiDeltaState();
       await readSse(res,signal,data=>applyOpenAiDelta(acc,data));
       return acc.content;

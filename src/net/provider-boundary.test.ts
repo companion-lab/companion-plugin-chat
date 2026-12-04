@@ -25,7 +25,7 @@ function response(kind: string, calls: Call[] = [], text = "") {
   const raw = kind === "openai" ? { choices: [{ message: { content: text, tool_calls: calls.map((c,i) => ({ id: `c${i}`, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args ?? {}) } })) } }] }
     : kind === "anthropic" ? { content: [...(text ? [{ type: "text", text }] : []), ...calls.map((c,i) => ({ type: "tool_use", id: `c${i}`, name: c.name, input: c.args ?? {} }))] }
     : chunks[0];
-  return { ok: true, chunks, json: async () => raw, nonStream: false };
+  return { ok: true, chunks, json: async () => raw, nonStream: false, headers:new Headers({"content-type":"text/event-stream"}) };
 }
 const calls = (count: number) => Array.from({ length: count }, (_, n) => ({ name: "catalog__read", args: { n } }));
 const constructors = { openai: OpenAIProvider, anthropic: AnthropicProvider, gemini: GeminiProvider };

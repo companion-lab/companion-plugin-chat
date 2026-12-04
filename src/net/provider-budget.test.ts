@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({ fetch: vi.fn(), execute: vi.fn() }));
 vi.mock("./fetch", () => ({
   doFetch: mocks.fetch,
   canStream: () => false,
-  responseIsJson: () => true,
+  responseIsEventStream: () => false,
   assertSseReadable: () => {},
 }));
 vi.mock("./tools", () => ({

@@ -124,6 +124,22 @@ for(const [kind,Provider]of Object.entries(constructors))describe(`${kind} upstr
   const json=vi.fn();m.fetch.mockResolvedValueOnce({ok:true,body:null,headers:new Headers({"content-type":"text/event-stream"}),json});
   await expect(new Provider(cfg).complete(messages,new AbortController().signal)).rejects.toThrow("SSE response body is not readable");expect(json).not.toHaveBeenCalled();expect(m.fetch).toHaveBeenCalledOnce();
  });
+ for(const contentType of ["text/plain; charset=utf-8","application/octet-stream",null,"text/event-stream-json"]){
+  for(const disableStream of [false,true])it(`JSON remains JSON for ${contentType??"missing Content-Type"}, stream disabled=${disableStream}`,async()=>{
+   if(disableStream)m.fetch.mockResolvedValueOnce(new Response("no stream",{status:501}));
+   let n=0;m.fetch.mockImplementation(async(url,req)=>{
+    if(disableStream){if(kind==="gemini")expect(url).toContain(":generateContent?");else expect(JSON.parse(req.body).stream).toBe(false)}
+    const res=n++===0?response(kind,calls(1),"",true):response(kind,[],"JSON remains JSON",true);
+    if(contentType===null)res.headers.delete("content-type");else res.headers.set("content-type",contentType);
+    return res;
+   });
+   expect((await run({maxActionSteps:1})).text).toBe("JSON remains JSON");expect(m.execute).toHaveBeenCalledOnce();expect(m.fetch).toHaveBeenCalledTimes(disableStream?3:2);
+  });
+  it(`plain completion parses JSON for ${contentType??"missing Content-Type"}`,async()=>{
+   const res=response(kind,[],"JSON summary",true);if(contentType===null)res.headers.delete("content-type");else res.headers.set("content-type",contentType);
+   m.fetch.mockResolvedValueOnce(res);expect(await new Provider(cfg).complete(messages,new AbortController().signal)).toBe("JSON summary");expect(m.fetch).toHaveBeenCalledOnce();expect(m.execute).not.toHaveBeenCalled();
+  });
+ }
  for(const key of ["maxActionSteps","maxToolCalls","maxProviderRetries"]as const)for(const value of [0,-1,1.2,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,"2",null])it(`rejects invalid ${key}=${String(value)} before HTTP`,async()=>{
   await expect(run({[key]:value}as any)).rejects.toThrow("Invalid tool budget");expect(m.fetch).not.toHaveBeenCalled();expect(m.execute).not.toHaveBeenCalled();
  });

@@ -40,7 +40,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsJson, assertSseReadable, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsEventStream, assertSseReadable, throwIfHttpError } from "../fetch";
 import { anthropicToolResultBlocks, anthropicAttachmentBlocks, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse, extractPartialText } from "../sse";
 
@@ -186,8 +186,7 @@ export class AnthropicProvider implements Provider {
         }
         await throwIfHttpError(res);
       }
-      const jsonBody = responseIsJson(res);
-      if (!canStream(res) && !jsonBody && !streamDisabled) {
+      if (!canStream(res) && responseIsEventStream(res) && !streamDisabled) {
         // Retry the same bounded step on the actual non-stream endpoint;
         // never force a final reply or bypass the ordinary tool parser.
         streamDisabled = true;
@@ -196,7 +195,7 @@ export class AnthropicProvider implements Provider {
         continue;
       }
       assertSseReadable(res, canStream(res));
-      const jsonResponse = (jsonBody || !canStream(res)) ? await res.json() : null;
+      const jsonResponse = responseIsEventStream(res) ? null : await res.json();
       type Block = {
         kind: "avatar" | "mcp" | "text" | "thinking";
         id: string;
@@ -515,7 +514,7 @@ export class AnthropicProvider implements Provider {
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
     }
     assertSseReadable(res, canStream(res));
-    if (canStream(res) && !responseIsJson(res)) {
+    if (responseIsEventStream(res)) {
       let text = "";
       await readSse(res,signal,data=>{
         const chunk = JSON.parse(data);

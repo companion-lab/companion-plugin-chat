@@ -57,15 +57,16 @@ export function canStream(res: Response): boolean {
   return !!res.body && typeof res.body.getReader === "function";
 }
 
-/** A readable HTTP body can still be a plain JSON response, not SSE. */
-export function responseIsJson(res: Response): boolean {
-  return /\bjson\b/i.test(res.headers?.get("content-type") ?? "");
+/** Only a declared event-stream response uses the SSE parser. Compatible
+ * servers may return ordinary JSON as text/plain or without Content-Type. */
+export function responseIsEventStream(res: Response): boolean {
+  return /^\s*text\/event-stream(?:\s*;|\s*$)/i.test(res.headers?.get("content-type") ?? "");
 }
 
 /** A declared SSE body cannot be deserialized as JSON when streaming is
  * unavailable. Call after any supported non-stream transport fallback. */
 export function assertSseReadable(res: Response, readable: boolean): void {
-  if (!readable && /^\s*text\/event-stream\b/i.test(res.headers?.get("content-type") ?? ""))
+  if (!readable && responseIsEventStream(res))
     throw new Error("SSE response body is not readable");
 }
 
