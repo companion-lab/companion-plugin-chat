@@ -6,6 +6,7 @@
 // emotion/motion from the avatar engine's reply contribution, see
 // ./reply.ts) and is forwarded to that contribution's `apply`.
 
+import type { ToolBudgetPolicy } from "./loop";
 import type { ChatMessage } from "./protocol";
 
 export type ProviderKind = "openai" | "anthropic" | "gemini";
@@ -14,6 +15,8 @@ export type ProviderConfig = {
   url: string;
   apiKey: string;
   model: string;
+  /** Optional per-provider tool-loop policy. Validated/snapshotted per turn. */
+  toolBudget?: Partial<ToolBudgetPolicy>;
   persona?: {
     companionName: string;
     userName: string;
