@@ -14,7 +14,7 @@ export type ClientEvents = {
    *  reply contribution). Fired mid-stream as inline tags resolve, then once
    *  more with the final record — the consumer dedups per key. */
   onData: (data: Record<string, unknown>) => void;
-  onDone: (fullText: string) => void;
+  onDone: (fullText: string, reasoning?: string) => void;
   onError: (e: Error) => void;
   /** Fired instead of onDone/onError when cancel() aborts the stream. */
   onAbort?: () => void;
@@ -101,7 +101,7 @@ export class RouterClient {
     if (result.usage) h.onUsage?.(result.usage);
     if (result.data && Object.keys(result.data).length) h.onData(result.data);
     h.onMcpCalls?.(result.mcpCalls);
-    h.onDone(result.text);
+    h.onDone(result.text, result.reasoning);
   }
 
   /** Plain completion (history compaction — net/compact.ts): no tools, no

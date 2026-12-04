@@ -50,6 +50,12 @@ export type Msg = {
   text: string;
   kind?: "compact";
   attachments?: MsgAttachment[];
+  /** Assistant only: the model's reasoning_content from thinking models.
+   *  Display-only today, but kept so later turns replay it — some
+   *  OpenAI-compatible servers (GLM/Z.ai) reject history whose earlier
+   *  assistant messages don't carry it back (HTTP 400, see
+   *  net/providers/openai.ts padMissingReasoning). */
+  reasoning?: string;
 };
 
 export const MAX_STORED_MSGS = 100;

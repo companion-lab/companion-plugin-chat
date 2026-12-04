@@ -42,6 +42,7 @@ import {
   openAiToolCalls,
 } from "../sse";
 import { StructuredStream } from "../structured";
+import { padMissingReasoning } from "../reasoning";
 
 export class OpenAIProvider implements Provider {
   readonly kind = "openai" as const;
@@ -93,7 +94,15 @@ export class OpenAIProvider implements Provider {
               ...openAIAttachmentParts(m.attachments),
             ],
           }
-        : { role: m.role, content: msgText(m) },
+        : {
+            role: m.role,
+            content: msgText(m),
+            // Reasoning models (GLM/Z.ai) require every earlier assistant
+            // message to carry its reasoning back — see padMissingReasoning.
+            ...(m.role === "assistant" && m.reasoning
+              ? { reasoning_content: m.reasoning }
+              : {}),
+          },
     );
     if (hint) {
       convo[0] = { role: "system", content: `${msgText(convo[0])}${hint}` };
@@ -162,6 +171,21 @@ export class OpenAIProvider implements Provider {
           step--;
           continue;
         }
+        // Missing reasoning_content: pad empty strings into assistant
+        // messages that lack the field and retry. Fires once per request
+        // state (pad count 0 = nothing left to add) so legacy history and
+        // mid-loop turns without reasoning both get covered.
+        if (
+          res.status === 400 &&
+          t.includes("reasoning_content") &&
+          padMissingReasoning(convo) > 0
+        ) {
+          console.warn(
+            `[llm] history rejected for missing reasoning_content (HTTP 400), retrying with empty reasoning_content padded in${t ? `: ${t.slice(0, 160)}` : ""}`,
+          );
+          step--;
+          continue;
+        }
         if (
           wantStream &&
           (res.status === 400 ||
@@ -195,6 +219,10 @@ export class OpenAIProvider implements Provider {
       const st = { emitted: "" };
       let content = "";
       let calls: McpNativeCall[] = [];
+      // This step's reasoning text (thinking models): rides on mid-loop
+      // assistant messages and is persisted on the final one
+      // (ProviderResult.reasoning → Msg.reasoning → replayed next turn).
+      let stepReasoning = "";
       // Survives past the streaming branch: the final reconcile needs whatever
       // reply fields already fired mid-stream.
       const tags = new StructuredStream(kinds);
@@ -246,6 +274,7 @@ export class OpenAIProvider implements Provider {
           continue;
         }
         content = acc.content;
+        stepReasoning = acc.reasoning;
         if (acc.usage) {
           lastUsage = {
             inputTokens: acc.usage.promptTokens,
@@ -288,10 +317,13 @@ export class OpenAIProvider implements Provider {
           };
         }
         const msg = raw?.choices?.[0]?.message;
-        if (typeof msg?.reasoning_content === "string" && msg.reasoning_content)
+        if (typeof msg?.reasoning_content === "string" && msg.reasoning_content) {
+          stepReasoning = msg.reasoning_content;
           onThinking?.(msg.reasoning_content);
-        else if (typeof msg?.reasoning === "string" && msg.reasoning)
+        } else if (typeof msg?.reasoning === "string" && msg.reasoning) {
+          stepReasoning = msg.reasoning;
           onThinking?.(msg.reasoning);
+        }
         content =
           typeof msg?.content === "string"
             ? msg.content
@@ -347,7 +379,11 @@ export class OpenAIProvider implements Provider {
             callsSoFar.push(fb);
             textOnlySteps = 0;
             const output = await execMcpCall(fb.qualified, fb.args, signal);
-            convo.push({ role: "assistant", content: content || "" });
+            convo.push({
+              role: "assistant",
+              content: content || "",
+              ...(stepReasoning ? { reasoning_content: stepReasoning } : {}),
+            });
             convo.push({
               role: "user",
               content: openAIToolResultContent(fb.qualified, output, goal),
@@ -369,7 +405,11 @@ export class OpenAIProvider implements Provider {
               console.log(
                 `[mcp] step ${step + 1}: task incomplete, nudging for next tool`,
               );
-              convo.push({ role: "assistant", content: content || "" });
+              convo.push({
+                role: "assistant",
+                content: content || "",
+                ...(stepReasoning ? { reasoning_content: stepReasoning } : {}),
+              });
               convo.push({
                 role: "user",
                 content: `${toolResultMessage("none", "No tool was called.", goal)} Keep working: call the next MCP tool now.`,
@@ -383,6 +423,7 @@ export class OpenAIProvider implements Provider {
         // Content may be the reply JSON shape or an inline-tag prose reply.
         return {
           ...finalReplyResult(content, kinds, tags),
+          ...(stepReasoning ? { reasoning: stepReasoning } : {}),
           mcpCalls: callsSoFar.map((c) => c.qualified),
           usage: lastUsage,
         };
@@ -394,7 +435,11 @@ export class OpenAIProvider implements Provider {
         console.log(
           `[mcp] step ${step + 1}: only duplicate alarm calls, nudging to reply`,
         );
-        convo.push({ role: "assistant", content: content || "" });
+        convo.push({
+          role: "assistant",
+          content: content || "",
+          ...(stepReasoning ? { reasoning_content: stepReasoning } : {}),
+        });
         convo.push({
           role: "user",
           content: `${toolResultMessage("alarms__alarm_create", "The alarm is already set — do not call alarms__alarm_create again. Now reply to the user confirming the alarm.", goal)}`,
@@ -411,6 +456,7 @@ export class OpenAIProvider implements Provider {
       convo.push({
         role: "assistant",
         content: content || "",
+        ...(stepReasoning ? { reasoning_content: stepReasoning } : {}),
         tool_calls: calls.map((c) => ({
           id: c.id,
           type: "function",
@@ -449,19 +495,46 @@ export class OpenAIProvider implements Provider {
       "Content-Type": "application/json",
     };
     if (this.cfg.apiKey) headers.Authorization = `Bearer ${this.cfg.apiKey}`;
-    const res = await doFetch(`${base}/v1/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: this.cfg.model,
-        messages: messages.map((m) => ({ role: m.role, content: msgText(m) })),
-        stream: false,
-      }),
-      signal,
-    });
+    // Same reasoning_content contract as chat(): assistant history carries
+    // its reasoning back; legacy entries without one are padded on the
+    // server's 400 (see padMissingReasoning).
+    const wire = messages.map((m) => ({
+      role: m.role,
+      content: msgText(m),
+      ...(m.role === "assistant" && m.reasoning
+        ? { reasoning_content: m.reasoning }
+        : {}),
+    }));
+    const post = () =>
+      doFetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: this.cfg.model,
+          messages: wire,
+          stream: false,
+        }),
+        signal,
+      });
+    let res = await post();
     if (!res.ok) {
       const t = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
+      if (
+        res.status === 400 &&
+        t.includes("reasoning_content") &&
+        padMissingReasoning(wire) > 0
+      ) {
+        console.warn(
+          "[llm] history rejected for missing reasoning_content (HTTP 400), retrying with empty reasoning_content padded in",
+        );
+        res = await post();
+        if (!res.ok) {
+          const t2 = await res.text().catch(() => "");
+          throw new Error(`HTTP ${res.status}: ${t2.slice(0, 200)}`);
+        }
+      } else {
+        throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
+      }
     }
     const raw = await res.json();
     const msg = raw?.choices?.[0]?.message;
