@@ -62,6 +62,13 @@ export function responseIsJson(res: Response): boolean {
   return /\bjson\b/i.test(res.headers?.get("content-type") ?? "");
 }
 
+/** A declared SSE body cannot be deserialized as JSON when streaming is
+ * unavailable. Call after any supported non-stream transport fallback. */
+export function assertSseReadable(res: Response, readable: boolean): void {
+  if (!readable && /^\s*text\/event-stream\b/i.test(res.headers?.get("content-type") ?? ""))
+    throw new Error("SSE response body is not readable");
+}
+
 export async function throwIfHttpError(res: Response): Promise<void> {
   if (!res.ok) {
     const t = await res.text().catch(() => "");

@@ -6,63 +6,72 @@ import type { ChatMessage } from "./protocol";
 import type { McpWireTool } from "./types";
 import { ASK_USER_QUALIFIED } from "./ask-user";
 
+/** Conservative defaults; each provider snapshots validated overrides per turn. */
 export const MCP_MAX_STEPS = 8;
 export const MCP_MAX_TOOL_CALLS = 16;
 export const MCP_MAX_RETRIES = 8;
-
-export function assertToolRetryBudget(retries: number): void {
-  if (retries >= MCP_MAX_RETRIES) {
-    throw new Error("Tool retry budget exhausted");
+export type ToolBudgetPolicy = {
+  maxActionSteps: number;
+  maxToolCalls: number;
+  maxProviderRetries: number;
+};
+export const DEFAULT_TOOL_BUDGET: Readonly<ToolBudgetPolicy> = Object.freeze({
+  maxActionSteps: MCP_MAX_STEPS,
+  maxToolCalls: MCP_MAX_TOOL_CALLS,
+  maxProviderRetries: MCP_MAX_RETRIES,
+});
+export function resolveToolBudget(overrides?: Partial<ToolBudgetPolicy>): ToolBudgetPolicy {
+  if (overrides !== undefined && (!overrides || typeof overrides !== "object" || Array.isArray(overrides)))
+    throw new TypeError("Invalid tool budget policy");
+  const policy = {...DEFAULT_TOOL_BUDGET, ...overrides};
+  for (const [key,value] of Object.entries(policy)) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_TOOL_BUDGET,key) || !Number.isSafeInteger(value) || value <= 0)
+      throw new TypeError(`Invalid tool budget: ${key} must be a positive finite safe integer`);
   }
+  return policy;
 }
-
-export function assertToolStepBudget(step: number): void {
-  if (step > MCP_MAX_STEPS) {
-    throw new Error("Tool loop step budget exhausted");
-  }
-}
-
-export function assertToolCallBudget(calls: number): void {
-  if (calls >= MCP_MAX_TOOL_CALLS) {
-    throw new Error("Tool call budget exhausted");
-  }
-}
-
 export type ToolAttempt = { qualified: string; args: unknown; resultReceived?: boolean };
-export class ToolBudgetError extends Error {
-  readonly attempts: Array<{ qualified: string; resultReceived: boolean }>;
-  constructor(reason: string, previous: ToolAttempt[]) {
-    super(`${reason}: ${previous.length} tool invocations attempted; ${previous.filter(c => c.resultReceived).length} returned results (not success confirmation); no additional tool dispatched`);
-    this.name = "ToolBudgetError";
-    this.attempts = previous.map(c => ({ qualified: c.qualified, resultReceived: !!c.resultReceived }));
-  }
-}
-
-/** Eight action-bearing iterations plus one synthesis-only iteration.
- * Call exhaustion may enter synthesis earlier. Never dispatch on that step. */
-export function isTerminalToolStep(step: number, attempted: number): boolean {
-  assertToolStepBudget(step);
-  return step === MCP_MAX_STEPS || attempted === MCP_MAX_TOOL_CALLS;
-}
-
 export function assertToolDispatchActive(signal: AbortSignal): void {
   if (signal.aborted) throw new DOMException("Turn aborted", "AbortError");
 }
-
-/** Reserve the entire deduplicated batch before any invocation. Accounting
- * is attempted invocations, not a claim that the requested action succeeded. */
+/** Entire deduplicated batch is admitted or rejected before any dispatch.
+ * This is admission atomicity, never rollback of previous side effects. */
 export function prepareToolBatch<T extends { qualified: string; args: unknown }>(
-  calls: T[], previous: ToolAttempt[],
-  signal: AbortSignal, terminal = false,
-): T[] {
+  calls: T[], previous: ToolAttempt[], signal: AbortSignal,
+  policy: ToolBudgetPolicy,
+): { calls: T[]; reason?: string } {
   assertToolDispatchActive(signal);
-  if (terminal && calls.length) {
-    throw new ToolBudgetError("Tool action budget exhausted", previous);
-  }
   const eligible = dropDuplicateAlarms(calls, previous);
-  if (previous.length + eligible.length > MCP_MAX_TOOL_CALLS)
-    throw new ToolBudgetError("Tool call budget exhausted", previous);
-  return eligible;
+  if (previous.length + eligible.length > policy.maxToolCalls)
+    return {calls:[],reason:`Tool invocation limit reached: the entire batch of ${eligible.length} calls was rejected with ${policy.maxToolCalls - previous.length} slots remaining. No call from this batch was executed.`};
+  return {calls:eligible};
+}
+/** Action, retry and synthesis state are separate. No mutable global policy. */
+export class ToolLoopBudget {
+  readonly policy: ToolBudgetPolicy;
+  actionSteps = 0;
+  private retries = 0;
+  reason = "";
+  constructor(overrides?: Partial<ToolBudgetPolicy>) { this.policy = resolveToolBudget(overrides); }
+  terminal(attempted: number): boolean {
+    if (!this.reason && this.actionSteps >= this.policy.maxActionSteps) this.reason = "Tool action-step limit reached.";
+    if (!this.reason && attempted >= this.policy.maxToolCalls) this.reason = "Tool invocation limit reached.";
+    return !!this.reason;
+  }
+  retry(): boolean {
+    if (this.retries >= this.policy.maxProviderRetries) { this.reason = "Provider retry limit reached; no further provider request was sent."; return false; }
+    this.retries++;
+    return true;
+  }
+  stop(reason: string): void { this.reason = reason; }
+  notice(previous: ToolAttempt[]): string {
+    return `[Tool execution stopped] ${this.reason} ${previous.length} invocations attempted; ${previous.filter(c=>c.resultReceived).length} returned results (receipt is not action success). No further tools are available. Use the accumulated results to give a final answer explaining the completed and unfinished parts. Do not retry or resume actions. Do not claim success for unknown outcomes. Earlier actions are not rolled back.`;
+  }
+}
+export function budgetFallbackResult(previous: ToolAttempt[], onToken?: (text:string)=>void, reason = "Tool execution limit reached") {
+  const text = `${reason} No further tools were run. Some requested work may be unfinished; unknown action outcomes are not confirmed.`;
+  onToken?.(text);
+  return {text,data:{},mcpCalls:previous.map(c=>c.qualified)};
 }
 
 // Consecutive text-only steps with the task still incomplete that get a

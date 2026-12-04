@@ -61,3 +61,34 @@ plugin…**:
 
 Non-tag runs of the workflow publish the same zips as run artifacts for
 testing. CI never touches the zips committed under `dist/`.
+
+## Tool-loop budgets
+
+Provider configuration accepts an optional `toolBudget` policy. Defaults are
+8 action-bearing steps, 16 attempted tool invocations and 8 provider retries
+per turn. Overrides must be positive finite safe integers; invalid policies
+are rejected before tool discovery or HTTP requests. Each turn snapshots its
+policy. No settings UI or persistent settings schema changes are required.
+
+```ts
+const provider = createProvider("openai", {
+  url, apiKey, model,
+  toolBudget: {
+    maxActionSteps: 12,
+    maxToolCalls: 24,
+    maxProviderRetries: 4,
+  },
+});
+```
+
+The same policy can be passed as the optional sixth `RouterClient` constructor
+argument. Text-only progress nudges and compatibility retries do not consume
+action-bearing steps. Synthesis does not consume an action step. An oversized
+batch is rejected in full before dispatch; previous side effects are not
+transactional and cannot be rolled back. Exhaustion stops tool dispatch and
+provides accumulated results plus the stop reason for one synthesis-only
+stage. Repeated terminal tool calls are ignored; usable text is retained, or a
+bounded limit message is returned without asserting unknown outcomes. Retry
+exhaustion returns that local limit message without another provider request.
+Transport and execution errors remain errors. No action is automatically
+replayed during response-format fallback.

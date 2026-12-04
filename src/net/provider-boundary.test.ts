@@ -50,18 +50,18 @@ for (const [kind, Provider] of Object.entries(constructors)) describe(`${kind} a
   });
   it("rejects ordinary tools on the final request without dispatch", async () => {
     m.fetch.mockImplementation(async () => response(kind, calls(1)));
-    await expect(run()).rejects.toMatchObject({ name: "ToolBudgetError", attempts: Array.from({length:8},()=>({qualified:"catalog__read",resultReceived:true})) });
+    expect((await run()).text).toContain("limit reached");
     expect(m.execute).toHaveBeenCalledTimes(MCP_MAX_STEPS);
     expect(m.fetch).toHaveBeenCalledTimes(MCP_MAX_STEPS + 1);
   });
   it("preflights an oversized first batch before any dispatch", async () => {
     m.fetch.mockResolvedValue(response(kind, calls(17)));
-    await expect(run()).rejects.toThrow(/call budget exhausted/);
+    expect((await run()).text).toContain("entire batch"); expect(m.fetch).toHaveBeenCalledTimes(2);
     expect(m.execute).not.toHaveBeenCalled();
   });
   it("rejects all three calls when only two remain", async () => {
-    m.fetch.mockResolvedValueOnce(response(kind, calls(14))).mockResolvedValueOnce(response(kind, calls(3)));
-    await expect(run()).rejects.toMatchObject({ name:"ToolBudgetError", attempts:Array.from({length:14},()=>({qualified:"catalog__read",resultReceived:true})) });
+    m.fetch.mockResolvedValueOnce(response(kind, calls(14))).mockResolvedValueOnce(response(kind, calls(3))).mockResolvedValueOnce(response(kind,[],"Completed the first part; remaining actions were not performed."));
+    expect((await run()).text).toContain("remaining actions were not performed");expect(m.fetch).toHaveBeenCalledTimes(3);
     expect(m.execute).toHaveBeenCalledTimes(14);
   });
   it("accepts an exact-fit batch then synthesizes without more tools", async () => {
@@ -91,7 +91,7 @@ for (const [kind, Provider] of Object.entries(constructors)) describe(`${kind} a
   });
   it("rejects extra ordinary tools even on JSON terminal fallback", async () => {
     m.fetch.mockImplementation(async () => ({ ...response(kind,calls(1)), nonStream:true, headers: new Headers({"content-type":"application/json"}) }));
-    await expect(run()).rejects.toThrow(/action budget exhausted/); expect(m.execute).toHaveBeenCalledTimes(8); expect(m.fetch).toHaveBeenCalledTimes(9);
+    expect((await run()).text).toContain("limit reached"); expect(m.execute).toHaveBeenCalledTimes(8); expect(m.fetch).toHaveBeenCalledTimes(9);
   });
   it("falls back from rejected final reply shaping without reopening tools", async () => {
     m.reply = { toolName: "synthetic_reply", schema: { type:"object", properties:{ text:{type:"string"} } } };

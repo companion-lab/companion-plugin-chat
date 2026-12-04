@@ -7,6 +7,7 @@ vi.mock("./fetch", () => ({
   doFetch: mocks.fetch,
   canStream: () => false,
   responseIsJson: () => true,
+  assertSseReadable: () => {},
 }));
 vi.mock("./tools", () => ({
   fetchMcpTools: async () => [{ qualified: "catalog__read", name: "read", description: "Read synthetic data", parameters: { type: "object" } }],
@@ -52,14 +53,14 @@ describe("OpenAI tool loop limits through provider entry point", () => {
   it("stops a model that keeps returning a tool call", async () => {
     mocks.fetch.mockImplementation(async () => response(1));
     mocks.execute.mockResolvedValue('{"found":true}');
-    await expect(run()).rejects.toThrow("action budget exhausted");
+    expect((await run()).text).toContain("limit reached");
     expect(mocks.fetch).toHaveBeenCalledTimes(MCP_MAX_STEPS + 1);
     expect(mocks.execute).toHaveBeenCalledTimes(MCP_MAX_STEPS);
   });
 
   it("rejects an oversized tool batch before dispatch", async () => {
     mocks.fetch.mockImplementation(async () => response(17));
-    await expect(run()).rejects.toThrow("call budget exhausted");
+    expect((await run()).text).toContain("entire batch");expect(mocks.fetch).toHaveBeenCalledTimes(2);
     expect(mocks.execute).not.toHaveBeenCalled();
   });
 

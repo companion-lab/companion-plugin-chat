@@ -35,8 +35,9 @@ export class RouterClient {
     apiKey: string,
     model: string,
     persona?: ProviderConfig["persona"],
+    toolBudget?: ProviderConfig["toolBudget"],
   ) {
-    this.provider = createProvider(kind, { url, apiKey, model, persona });
+    this.provider = createProvider(kind, { url, apiKey, model, persona, toolBudget });
   }
 
   cancel() {

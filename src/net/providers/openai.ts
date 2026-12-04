@@ -10,13 +10,12 @@ import type { ChatMessage } from "../protocol";
 import { fetchMcpTools, mcpSystemHint, toOpenAITools, execMcpCall, isToolDisabled } from "../tools";
 import { askUserTool } from "../ask-user";
 import {
-  MCP_MAX_STEPS,
+  ToolLoopBudget,
+  budgetFallbackResult,
   MCP_MAX_TEXT_STEPS,
   type ToolAttempt,
-  isTerminalToolStep,
   prepareToolBatch,
   assertToolDispatchActive,
-  assertToolRetryBudget,
   shouldUseMcp,
   keywordFallback,
   dropDuplicateAlarms,
@@ -37,7 +36,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsJson } from "../fetch";
+import { doFetch, canStream, responseIsJson, assertSseReadable } from "../fetch";
 import { openAIToolResultContent, openAIToolResultSplit, openAIMediaParts, openAIAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import {
   readSse,
@@ -73,6 +72,8 @@ export class OpenAIProvider implements Provider {
 
     // Gate: skip tool discovery entirely unless the message looks like
     // it needs a tool.
+    const budget = new ToolLoopBudget(this.cfg.toolBudget);
+    let synthesisNotified = false;
     const probeTools = await fetchMcpTools();
     const mcpArmed = shouldUseMcp(messages, probeTools);
     // ask_user is offered on every message so the model can clarify an
@@ -112,7 +113,6 @@ export class OpenAIProvider implements Provider {
     // Consecutive text-only steps nudged without progress (see
     // MCP_MAX_TEXT_STEPS); reset wherever a tool call actually runs.
     let textOnlySteps = 0;
-    let retries = 0;
     // Context-fill detection (net/compact.ts): the last request is the
     // largest (the tool loop only appends), so its input tokens are the
     // number that matters. Kept across steps, reported on the final result.
@@ -125,9 +125,15 @@ export class OpenAIProvider implements Provider {
     // runtimes) still work if we just ask for the JSON shape in prose.
     let replyToolDisabled = false;
 
-    for (let step = 0; step <= MCP_MAX_STEPS; step++) {
+    // Every admitted nonempty batch consumes one action step; nudges and
+    // compatibility retries have independent finite caps. Terminal returns.
+    for (let step = 0; ; step++) {
       assertToolDispatchActive(signal);
-      const lastStep = isTerminalToolStep(step, callsSoFar.length);
+      const lastStep = budget.terminal(callsSoFar.length);
+      if (lastStep && !synthesisNotified) {
+        synthesisNotified = true;
+        convo.push({role:"user",content:budget.notice(callsSoFar)});
+      }
       const wantStream = !streamDisabled;
       const body: Record<string, unknown> = {
         model: this.cfg.model,
@@ -166,7 +172,7 @@ export class OpenAIProvider implements Provider {
             `[llm] media parts rejected (HTTP ${res.status}), retrying with media stripped${t ? `: ${t.slice(0, 160)}` : ""}`,
           );
           stripConvoMedia(convo, serverRejectionReason(t));
-          assertToolRetryBudget(retries++);
+          if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
           step--;
           continue;
         }
@@ -181,7 +187,7 @@ export class OpenAIProvider implements Provider {
             `[llm] streaming rejected (HTTP ${res.status}), retrying non-stream`,
           );
           streamDisabled = true;
-          assertToolRetryBudget(retries++);
+          if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
           step--;
           continue;
         }
@@ -195,7 +201,7 @@ export class OpenAIProvider implements Provider {
             `[llm] forced ${carrier} rejected (HTTP ${res.status}), retrying without tool_choice`,
           );
           replyToolDisabled = true;
-          assertToolRetryBudget(retries++);
+          if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
           step--;
           continue;
         }
@@ -204,10 +210,11 @@ export class OpenAIProvider implements Provider {
 
       if (wantStream && !canStream(res) && !responseIsJson(res)) {
         streamDisabled = true;
-        assertToolRetryBudget(retries++);
+        if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
         step--;
         continue;
       }
+      assertSseReadable(res, canStream(res));
       const st = { emitted: "" };
       let content = "";
       let calls: McpNativeCall[] = [];
@@ -215,7 +222,7 @@ export class OpenAIProvider implements Provider {
       // reply fields already fired mid-stream.
       const tags = new StructuredStream(kinds);
 
-      if (wantStream && canStream(res) && !responseIsJson(res)) {
+      if (canStream(res) && !responseIsJson(res)) {
         const acc = openAiDeltaState();
         let seen = 0;
         let seenReasoning = 0;
@@ -258,7 +265,7 @@ export class OpenAIProvider implements Provider {
           console.warn("[llm] no SSE frames from server, retrying non-stream");
           await res.body?.cancel().catch(() => {});
           streamDisabled = true;
-          assertToolRetryBudget(retries++);
+          if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
           step--;
           continue;
         }
@@ -346,7 +353,12 @@ export class OpenAIProvider implements Provider {
             : [];
       }
 
-      if (lastStep) prepareToolBatch(calls, callsSoFar, signal, true);
+      if (lastStep) {
+        // Ignore repeated action calls on synthesis; preserve usable text.
+        calls = [];
+        if (!finalReplyResult(content,kinds,tags).text.trim())
+          return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
+      }
       if (!calls.length) {
         // Model answered in text: try keyword fallback before giving up
         // (small local models often acknowledge tools but don't emit tool_calls).
@@ -363,7 +375,9 @@ export class OpenAIProvider implements Provider {
             console.log(
               `[mcp] keyword fallback: ${fb.qualified} ${JSON.stringify(fb.args)}`,
             );
-            prepareToolBatch([fb], callsSoFar, signal);
+            const batch = prepareToolBatch([fb],callsSoFar,signal,budget.policy);
+            if (batch.reason) { budget.stop(batch.reason); continue; }
+            budget.actionSteps++;
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
@@ -409,8 +423,11 @@ export class OpenAIProvider implements Provider {
           usage: lastUsage,
         };
       }
-      calls = prepareToolBatch(calls, callsSoFar, signal, lastStep);
+      const batch = prepareToolBatch(calls,callsSoFar,signal,budget.policy);
+      if (batch.reason) { budget.stop(batch.reason); continue; }
+      calls = batch.calls;
       if (!calls.length && !lastStep) {
+        if (++textOnlySteps > MCP_MAX_TEXT_STEPS) { budget.stop("Repeated duplicate tool calls made no progress."); continue; }
         // Everything this step produced was a duplicate alarm create.
         // Tell the model the alarm already exists instead of looping.
         console.log(
@@ -423,6 +440,7 @@ export class OpenAIProvider implements Provider {
         });
         continue;
       }
+      budget.actionSteps++;
       textOnlySteps = 0;
       convo.push({
         role: "assistant",
@@ -457,7 +475,6 @@ export class OpenAIProvider implements Provider {
         }
       }
     }
-    throw new Error("mcp loop exhausted");
   }
 
   /** Plain completion for history compaction (net/compact.ts): no tools, no
@@ -481,6 +498,12 @@ export class OpenAIProvider implements Provider {
     if (!res.ok) {
       const t = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
+    }
+    assertSseReadable(res, canStream(res));
+    if (canStream(res) && !responseIsJson(res)) {
+      const acc = openAiDeltaState();
+      await readSse(res,signal,data=>applyOpenAiDelta(acc,data));
+      return acc.content;
     }
     const raw = await res.json();
     const msg = raw?.choices?.[0]?.message;
