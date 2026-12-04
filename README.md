@@ -92,3 +92,37 @@ bounded limit message is returned without asserting unknown outcomes. Retry
 exhaustion returns that local limit message without another provider request.
 Transport and execution errors remain errors. No action is automatically
 replayed during response-format fallback.
+
+## Turn phases and deadlines
+
+`RouterClient` owns one active chat turn. Starting another turn or calling
+`cancel()` aborts that owner's signal and settles its callbacks even if the
+provider ignores cancellation. Late tokens, data, usage and completion from a
+retired turn are ignored. Operator cancellation calls `onAbort` without
+inventing an assistant utterance. Its optional information reports
+`backendMayContinue` when a backend tool was in flight; this does not promise
+remote rollback or cancellation of an already-dispatched backend call.
+
+The optional seventh constructor argument configures turn deadlines in
+milliseconds; the sixth remains the tool-loop budget policy. Defaults:
+
+| Deadline | Milliseconds |
+|---|---:|
+| First model progress / prefill | 180000 |
+| Stream inactivity after progress | 60000 |
+| Tool operation / discovery | 60000 |
+| Cumulative human wait | 330000 |
+| Active computation per turn | 600000 |
+
+Overrides must be positive integer milliseconds within the timer range
+(2147483647 maximum). Human wait pauses the active-computation clock and has
+its own finite cumulative bound. Protocol activity, including reasoning-only
+frames, counts as model progress. A new model request gets its own prefill
+window; continuous activity still cannot extend the active-turn safety cap.
+The ask_user backstop releases timers/listeners on answer, skip, cancellation
+or handler failure. Timeouts use `onError`; normal tool-loop action exhaustion
+retains its synthesis-only completion behavior.
+
+These policies apply to Router chat turns. Plain history completion continues
+to use the caller-provided AbortSignal. No history journal, UI ownership or
+persistent settings schema change is included here.

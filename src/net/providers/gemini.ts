@@ -53,13 +53,17 @@ export class GeminiProvider implements Provider {
     memoryContext,
     onToken,
     onThinking,
+    onPhase,
+    onProgress,
   }: ProviderRequest): Promise<ProviderResult> {
     const base = this.cfg.url.replace(/\/+$/, "").replace(/\/v1(beta)?$/, "");
     const key = encodeURIComponent(this.cfg.apiKey);
 
     const budget = new ToolLoopBudget(this.cfg.toolBudget);
     let synthesisNotified = false;
+    onPhase?.("tool");
     const probeTools = await fetchMcpTools();
+    onPhase?.("model");
     const mcpArmed = shouldUseMcp(messages, probeTools);
     // ask_user rides along on every message so unclear instructions can be
     // clarified; the nudge gate below stays keyed to mcpArmed so casual
@@ -109,6 +113,7 @@ export class GeminiProvider implements Provider {
     // compatibility retries have independent finite caps. Terminal returns.
     for (let step = 0; ; step++) {
       assertToolDispatchActive(signal);
+      onPhase?.("model");
       const lastStep = budget.terminal(callsSoFar.length);
       if (lastStep && !synthesisNotified) {
         synthesisNotified = true;
@@ -197,6 +202,7 @@ export class GeminiProvider implements Provider {
       let stepIn = 0;
       let stepOut = 0;
       const consume = (data: string) => {
+        onProgress?.();
         let chunk: any;
         try {
           chunk = JSON.parse(data);
@@ -270,7 +276,7 @@ export class GeminiProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             contents = [
               ...contents,
@@ -363,7 +369,7 @@ export class GeminiProvider implements Provider {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         contents = [
           ...contents,

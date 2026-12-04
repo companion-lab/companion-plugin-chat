@@ -140,6 +140,38 @@ for(const [kind,Provider]of Object.entries(constructors))describe(`${kind} upstr
    m.fetch.mockResolvedValueOnce(res);expect(await new Provider(cfg).complete(messages,new AbortController().signal)).toBe("JSON summary");expect(m.fetch).toHaveBeenCalledOnce();expect(m.execute).not.toHaveBeenCalled();
   });
  }
+ for(const json of [false,true])it(`forwards real dispatcher phase and protocol progress (${json?"JSON":"SSE"})`,async()=>{
+  const actual=await vi.importActual<typeof import("./tools")>("./tools");let release!:(text:string)=>void;
+  const execute=vi.fn(()=>new Promise<string>(resolve=>{release=resolve}));
+  (globalThis as any).__companion_host__={tools:{get:()=>new Map([["catalog__read",{name:"read",description:"fixture",execute}]])}};
+  m.execute.mockImplementation(actual.execMcpCall);
+  m.fetch.mockResolvedValueOnce(response(kind,calls(1),"",json)).mockImplementationOnce(async(_url,req)=>{
+   expect(ordinary(JSON.parse(req.body))).toBeFalsy();return response(kind,[],"phase done",json);
+  });
+  const phases=vi.fn(),progress=vi.fn();const running=new Provider({...cfg,toolBudget:{maxActionSteps:1}}).chat({messages,signal:new AbortController().signal,onPhase:phases,onProgress:progress});
+  await vi.waitFor(()=>expect(execute).toHaveBeenCalledOnce());expect(phases).toHaveBeenLastCalledWith("tool");expect(progress).toHaveBeenCalled();
+  release("fixture result");expect((await running).text).toBe("phase done");expect(phases).toHaveBeenLastCalledWith("model");expect(m.execute).toHaveBeenCalledOnce();expect(m.fetch).toHaveBeenCalledTimes(2);
+ });
+ it("real Router/provider/ask_user permits a long human wait without a model timeout",async()=>{
+  vi.useFakeTimers();let answer!:(text:string)=>void;const handler=vi.fn(()=>new Promise<string>(resolve=>{answer=resolve}));setAskUserHandler(handler);
+  const c=new RouterClient(kind as keyof typeof constructors,cfg.url,"",cfg.model,undefined,{maxActionSteps:1});
+  const h={onToken:vi.fn(),onData:vi.fn(),onDone:vi.fn(),onError:vi.fn(),onAbort:vi.fn()};
+  try{
+   m.fetch.mockResolvedValueOnce(response(kind,[{name:"builtin__ask_user",args:{question:"Which item?"}}])).mockResolvedValueOnce(response(kind,[],"answer received"));
+   const running=c.chat(messages,h);await vi.waitFor(()=>expect(handler).toHaveBeenCalledOnce());await vi.advanceTimersByTimeAsync(240_000);
+   expect(c.active).toBe(true);expect(h.onError).not.toHaveBeenCalled();answer("chosen item");await running;
+   expect(h.onDone).toHaveBeenCalledWith("answer received");expect(h.onAbort).not.toHaveBeenCalled();expect(vi.getTimerCount()).toBe(0);
+  }finally{c.cancel();clearAskUserHandler(handler);vi.useRealTimers()}
+ });
+ it("real human-wait cancellation is silent and cannot cause another provider request",async()=>{
+  vi.useFakeTimers();let answer!:(text:string)=>void;const handler=vi.fn(()=>new Promise<string>(resolve=>{answer=resolve}));setAskUserHandler(handler);
+  const c=new RouterClient(kind as keyof typeof constructors,cfg.url,"",cfg.model);const h={onToken:vi.fn(),onData:vi.fn(),onDone:vi.fn(),onError:vi.fn(),onAbort:vi.fn()};
+  try{
+   m.fetch.mockResolvedValueOnce(response(kind,[{name:"builtin__ask_user",args:{question:"Which item?"}}]));const running=c.chat(messages,h);
+   await vi.waitFor(()=>expect(handler).toHaveBeenCalledOnce());c.cancel();await running;answer("late answer");await vi.advanceTimersByTimeAsync(1);
+   expect(h.onAbort).toHaveBeenCalledWith({backendMayContinue:false});expect(h.onError).not.toHaveBeenCalled();expect(h.onDone).not.toHaveBeenCalled();expect(h.onToken).not.toHaveBeenCalled();expect(m.fetch).toHaveBeenCalledOnce();expect(vi.getTimerCount()).toBe(0);
+  }finally{c.cancel();clearAskUserHandler(handler);vi.useRealTimers()}
+ });
  for(const key of ["maxActionSteps","maxToolCalls","maxProviderRetries"]as const)for(const value of [0,-1,1.2,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,"2",null])it(`rejects invalid ${key}=${String(value)} before HTTP`,async()=>{
   await expect(run({[key]:value}as any)).rejects.toThrow("Invalid tool budget");expect(m.fetch).not.toHaveBeenCalled();expect(m.execute).not.toHaveBeenCalled();
  });

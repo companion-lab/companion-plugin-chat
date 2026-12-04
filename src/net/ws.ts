@@ -1,7 +1,8 @@
-// Port of the host's app/src/net/ws.ts (unchanged apart from the reply
-// `data` record now coming from ./types instead of typed Emotion/Motion).
+// Provider router adapted from the host: owns one chat turn and its phase
+// deadlines. Reply data stays generic through ./types.
 
 import type { ChatMessage } from "./protocol";
+import { TurnDeadlineBudget, deadlinePolicy, type TurnDeadlinePolicy } from "./deadlines";
 import type { ProviderUsage } from "./types";
 import type { Provider, ProviderConfig, ProviderKind } from "./providers";
 import { createProvider } from "./providers";
@@ -17,7 +18,7 @@ export type ClientEvents = {
   onDone: (fullText: string) => void;
   onError: (e: Error) => void;
   /** Fired instead of onDone/onError when cancel() aborts the stream. */
-  onAbort?: () => void;
+  onAbort?: (info: { backendMayContinue: boolean }) => void;
   onMcpCalls?: (calls: string[]) => void;
   /** Token usage of the final (largest) request of the turn — the real
    *  context fill the auto-compact trigger and the header indicator read.
@@ -25,9 +26,13 @@ export type ClientEvents = {
   onUsage?: (u: ProviderUsage) => void;
 };
 
+
 export class RouterClient {
   private provider: Provider;
+  private generation = 0;
   private aborter: AbortController | null = null;
+  private budget: TurnDeadlineBudget | null = null;
+  private deadlines: TurnDeadlinePolicy;
 
   constructor(
     kind: ProviderKind,
@@ -36,18 +41,16 @@ export class RouterClient {
     model: string,
     persona?: ProviderConfig["persona"],
     toolBudget?: ProviderConfig["toolBudget"],
+    deadlines?: Partial<TurnDeadlinePolicy>,
   ) {
     this.provider = createProvider(kind, { url, apiKey, model, persona, toolBudget });
+    this.deadlines = deadlinePolicy(deadlines);
   }
 
   cancel() {
-    const ac = this.aborter;
-    this.aborter = null;
-    try {
-      ac?.abort();
-    } catch {
-      /* already settled */
-    }
+    const info = { backendMayContinue: this.budget?.phase === "tool" };
+    this.aborter?.abort();
+    return info;
   }
 
   get active(): boolean {
@@ -58,51 +61,62 @@ export class RouterClient {
    *  net/memory.ts); ""/undefined = no memory. Threaded into the provider
    *  request so it lands in the system prompt, not as a wire message. */
   async chat(messages: ChatMessage[], h: ClientEvents, memoryContext?: string) {
+    const generation = ++this.generation;
+    this.cancel();
+    // Cancellation callbacks may synchronously start a newer turn.
+    if (this.generation !== generation) return;
     const ac = new AbortController();
     this.aborter = ac;
-    console.log("[llm] ── request ──");
-    console.log("[llm] provider: " + this.provider.kind);
-    for (const m of messages) {
-      const c =
-        typeof m.content === "string" ? m.content : JSON.stringify(m.content);
-      console.log("[llm]   " + m.role + ": " + JSON.stringify(c));
-    }
-
-    let result;
+    let settled = false;
+    let timeoutError: Error | undefined;
+    let rejectAbort: (e: Error) => void = () => {};
+    const current = () => !settled && this.aborter === ac;
+    const budget = new TurnDeadlineBudget(this.deadlines, (error) => {
+      timeoutError = error;
+      ac.abort();
+    });
+    this.budget = budget;
+    const cleanup = () => {
+      budget.dispose();
+      ac.signal.removeEventListener("abort", onAbort);
+      if (this.aborter === ac) { this.aborter = null; this.budget = null; }
+    };
+    const settle = (notify: () => void) => {
+      if (!current()) return;
+      settled = true;
+      cleanup();
+      notify();
+    };
+    const onAbort = () => {
+      const info = { backendMayContinue: budget.phase === "tool" };
+      const e = timeoutError ?? new DOMException("Turn aborted", "AbortError");
+      rejectAbort(e);
+      settle(() => timeoutError ? h.onError(timeoutError) : h.onAbort?.(info));
+    };
+    const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+    ac.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      result = await this.provider.chat({
-        messages,
-        signal: ac.signal,
-        memoryContext: memoryContext || undefined,
-        onToken: (t) => h.onToken(t),
-        onThinking: (t) => h.onThinking?.(t),
-        onData: (d) => {
-          if (d && Object.keys(d).length) h.onData(d);
+      const result = await Promise.race([this.provider.chat({
+        messages, signal: ac.signal, memoryContext: memoryContext || undefined,
+        onPhase: (phase) => { if (current()) budget.setPhase(phase); },
+        onProgress: () => { if (current()) budget.progress(); },
+        onToken: (t) => { if (current()) { budget.progress(); h.onToken(t); } },
+        onThinking: (t) => { if (current()) { budget.progress(); h.onThinking?.(t); } },
+        onData: (data) => {
+          if (current()) { budget.progress(); if (data && Object.keys(data).length) h.onData(data); }
         },
-      });
+      }), aborted]);
+      // Each callback can re-enter (e.g. start a new turn). Recheck ownership
+      // after every boundary so old usage/data/terminal events cannot leak.
+      if (current() && result.usage) h.onUsage?.(result.usage);
+      if (current() && result.data && Object.keys(result.data).length) h.onData(result.data);
+      if (current()) h.onMcpCalls?.(result.mcpCalls);
+      settle(() => h.onDone(result.text));
     } catch (e) {
-      if (ac.signal.aborted) {
-        h.onAbort?.();
-        return;
-      }
-      h.onError(e instanceof Error ? e : new Error(String(e)));
-      return;
+      settle(() => h.onError(e instanceof Error ? e : new Error(String(e))));
     } finally {
-      if (this.aborter === ac) this.aborter = null;
+      cleanup();
     }
-
-    console.log("[llm] ── response ──");
-    console.log("[llm] text:    " + JSON.stringify(result.text));
-    const dataKeys = Object.keys(result.data ?? {});
-    if (dataKeys.length) console.log("[llm] data:    " + JSON.stringify(result.data));
-    if (result.mcpCalls.length) console.log("[llm] mcp:     " + result.mcpCalls.join(", "));
-    if (result.usage)
-      console.log("[llm] usage:   " + result.usage.inputTokens + " in / " + result.usage.outputTokens + " out");
-
-    if (result.usage) h.onUsage?.(result.usage);
-    if (result.data && Object.keys(result.data).length) h.onData(result.data);
-    h.onMcpCalls?.(result.mcpCalls);
-    h.onDone(result.text);
   }
 
   /** Plain completion (history compaction — net/compact.ts): no tools, no

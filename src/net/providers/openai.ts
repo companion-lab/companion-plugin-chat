@@ -57,6 +57,8 @@ export class OpenAIProvider implements Provider {
     memoryContext,
     onToken,
     onThinking,
+    onPhase,
+    onProgress,
     onData,
   }: ProviderRequest): Promise<ProviderResult> {
     // The reply shape (schema/prompt/carrier tool) comes from whichever
@@ -74,7 +76,9 @@ export class OpenAIProvider implements Provider {
     // it needs a tool.
     const budget = new ToolLoopBudget(this.cfg.toolBudget);
     let synthesisNotified = false;
+    onPhase?.("tool");
     const probeTools = await fetchMcpTools();
+    onPhase?.("model");
     const mcpArmed = shouldUseMcp(messages, probeTools);
     // ask_user is offered on every message so the model can clarify an
     // unclear instruction; MCP tools only join when the request looks
@@ -129,6 +133,7 @@ export class OpenAIProvider implements Provider {
     // compatibility retries have independent finite caps. Terminal returns.
     for (let step = 0; ; step++) {
       assertToolDispatchActive(signal);
+      onPhase?.("model");
       const lastStep = budget.terminal(callsSoFar.length);
       if (lastStep && !synthesisNotified) {
         synthesisNotified = true;
@@ -231,6 +236,7 @@ export class OpenAIProvider implements Provider {
         // and stream the raw text instead.
         let prose: boolean | null = null;
         await readSse(res, signal, (data) => {
+          onProgress?.();
           applyOpenAiDelta(acc, data);
           // Reasoning deltas carry no content, so they must be emitted
           // before the content early-return below.
@@ -301,6 +307,7 @@ export class OpenAIProvider implements Provider {
         }
       } else {
         const raw = await res.json();
+        onProgress?.();
         if (
           raw?.usage &&
           typeof raw.usage === "object" &&
@@ -381,7 +388,7 @@ export class OpenAIProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             convo.push({ role: "assistant", content: content || "" });
             convo.push({
@@ -454,7 +461,7 @@ export class OpenAIProvider implements Provider {
       for (const c of calls) {
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         // Tool messages must stay string-only on official OpenAI (and most
         // compatible servers), so media rides in a following user message.
