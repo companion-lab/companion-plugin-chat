@@ -39,6 +39,7 @@ import {
 } from "react";
 import type { PluginContext, TtsStream } from "@companion-lab/plugin";
 import type { ChatMessage } from "./net/protocol";
+import type { TurnRecord } from "./chat-history";
 import type { ProviderUsage } from "./net/types";
 import { RouterClient } from "./net/ws";
 import { buildSystemPrompt, getReplyContribution } from "./net/reply";
@@ -61,6 +62,8 @@ import { SessionList } from "./SessionList";
 import { injectStyles } from "./styles";
 import {
   getChatHistory,
+  interruptedReply,
+  failedReply,
   setHistorySnapshot,
   flushChatHistorySave,
   subscribeChatHistory,
@@ -95,7 +98,34 @@ import {
 // the handler backstop in net/ask-user.ts.
 const ASK_TIMEOUT_MS = 120_000;
 
-type PendingAsk = AskUserRequest & { resolve: (answer: string) => void };
+import { sanitizeTurnRecord } from "./turn-journal";
+
+type PanelTurn = {
+  id: string;
+  record: TurnRecord;
+  hasClarification?: boolean;
+  sessionId: string | null;
+  aborter: AbortController;
+  client: RouterClient;
+  finalized: boolean;
+  partial: string;
+};
+function pendingCheckpoint(history: Msg[], turn: PanelTurn): Msg[] {
+  const meaningful =
+    turn.hasClarification || turn.record.tools.length || !!turn.partial;
+  return [
+    ...history.filter((m) => !(m.pending && m.turnId === turn.id)),
+    {
+      role: "assistant",
+      text: turn.partial,
+      turnId: turn.id,
+      completion: "interrupted",
+      pending: true,
+      ...(meaningful ? { turnRecord: structuredClone(turn.record) } : {}),
+    },
+  ];
+}
+type PendingAsk = AskUserRequest & { resolve: (answer: string) => void; owner: PanelTurn };
 
 // ─── Transitional voice/ui-prefs reads (the voice plugin owns that store) ──
 
@@ -164,6 +194,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
 
   // Forward-declared so the session handlers can stop an in-flight turn.
   const stopRef = useRef<() => void>(() => {});
+  const attachmentEpochRef = useRef(0);
 
   const [input, setInput] = useState("");
   // Files picked/pasted but not sent yet (see net/attachments.ts). Cleared
@@ -178,10 +209,14 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const [err, setErr] = useState<string | null>(null);
   const clientRef = useRef<RouterClient | null>(null);
   const isSendingRef = useRef(false);
+  const activeTurnRef = useRef<PanelTurn | null>(null);
+  const ownsTurn = useCallback((turn: PanelTurn) =>
+    activeTurnRef.current === turn && !turn.finalized && getActiveSessionId() === turn.sessionId, []);
+  const [turnNotice, setTurnNotice] = useState<string | null>(null);
   // Messages typed while a turn is in flight, replayed when it finishes.
   // Attachments ride along so a queued send doesn't lose its files.
   const pendingQueueRef = useRef<
-    Array<{ text: string; attachments?: PendingAttachment[] }>
+    Array<{ text: string; attachments?: PendingAttachment[]; sessionId: string | null }>
   >([]);
   // Auto-compact (net/compact.ts): server-reported usage of the last turn
   // (the real context fill), the transient compacting state, and its guard
@@ -196,6 +231,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // Live stream text buffer (runTurn writes, the ask-card handler may clear
   // a silent question out of it — see the ask handler below).
   const streamAccRef = useRef("");
+  const speechGenerationRef = useRef(0);
 
   // Active clarifying question from the ask_user tool: shown as a card, the
   // user's reply resolves the pending tool call inside the running LLM turn.
@@ -234,9 +270,11 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   );
 
   const stopStream = useCallback(() => {
+    speechGenerationRef.current++;
     streamTtsRef.current?.stop();
     streamTtsRef.current = null;
     ctx.avatar.setViseme("neutral");
+    setSpeaking(false);
   }, [ctx]);
 
   const handleSpeakingChange = useCallback((v: boolean) => {
@@ -245,30 +283,31 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
 
   const onStreamToken = useCallback(
     (token: string) => {
-      if (!token) return;
+      const owner = activeTurnRef.current;
+      if (!token || !owner || !ownsTurn(owner)) return;
       if (!streamTtsRef.current) {
         const tts = ctx.services.tts();
+        const generation = ++speechGenerationRef.current;
+        const live = () => speechGenerationRef.current === generation;
         streamTtsRef.current = tts.createStream(
           {},
-          onViseme,
+          (name, weight) => { if (live()) onViseme(name, weight); },
           () => {
+            if (!live()) return;
             ctx.avatar.setViseme("neutral");
             streamTtsRef.current = null;
           },
-          handleSpeakingChange,
+          (value) => { if (live()) handleSpeakingChange(value); },
         );
       }
       streamTtsRef.current.push(token);
     },
-    [ctx, onViseme, handleSpeakingChange],
+    [ctx, onViseme, handleSpeakingChange, ownsTurn],
   );
 
   const onStreamStart = useCallback(() => {
-    if (streamTtsRef.current) {
-      streamTtsRef.current.stop();
-      streamTtsRef.current = null;
-    }
-  }, []);
+    stopStream();
+  }, [stopStream]);
 
   const onStreamDone = useCallback((_fullText: string) => {
     streamTtsRef.current?.flush();
@@ -366,6 +405,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   }, [disarm]);
 
   useEffect(() => {
+    stopRef.current();
     clientRef.current = new RouterClient(
       api.provider,
       api.url,
@@ -385,7 +425,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // Flush any pending debounced save on unmount.
   useEffect(
     () => () => {
-      void flushChatHistorySave();
+      stopRef.current();
+      void flushChatHistorySave().catch(() => ctx.log.warn("chat history save failed"));
     },
     [],
   );
@@ -421,15 +462,16 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         window.clearTimeout(askTimerRef.current);
         askTimerRef.current = null;
       }
+      if (!ownsTurn(ask.owner)) { ask.resolve(""); return false; }
       const text = answer.trim();
       if (text) {
-        // The question commits as a plain assistant bubble — the ask UI is
-        // just a chat bubble now (no ❓ chrome).
-        commitHistory([
+        ask.owner.hasClarification = true;
+        if (ask.silent && ask.owner.partial.trim() === ask.question.trim()) ask.owner.partial = "";
+        commitHistory(pendingCheckpoint([
           ...historyRef.current,
-          { role: "assistant", text: ask.question },
-          { role: "user", text },
-        ]);
+          { role: "assistant", text: ask.question, turnId: ask.owner.id },
+          { role: "user", text, turnId: ask.owner.id },
+        ], ask.owner));
         // Memory capture: onDone only sees the final reply, so the clarifying
         // question and the user's answer are captured here instead.
         const now = Date.now();
@@ -443,7 +485,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       ask.resolve(text);
       return true;
     },
-    [ctx, commitHistory],
+    [ctx, commitHistory, ownsTurn],
   );
 
   const answerAskRef = useRef(answerAsk);
@@ -454,6 +496,64 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const dismissAsk = useCallback(() => {
     answerAskRef.current("");
   }, []);
+
+  const finishIncomplete = useCallback(
+    (
+      turn: PanelTurn,
+      status: "interrupted" | "failed",
+      error?: Error,
+      info?: { backendMayContinue: boolean },
+    ) => {
+      if (activeTurnRef.current !== turn || turn.finalized) return;
+      turn.finalized = true;
+      turn.aborter.abort();
+      const cancelInfo = turn.client.cancel();
+      if (getActiveSessionId() === turn.sessionId) {
+        const meaningful =
+          turn.hasClarification || turn.record.tools.length || !!turn.partial;
+        const terminal: Msg = {
+          ...(status === "interrupted"
+            ? interruptedReply(turn.partial)
+            : failedReply(turn.partial)),
+          turnId: turn.id,
+          ...(meaningful ? { turnRecord: structuredClone(turn.record) } : {}),
+        };
+        commitHistory([
+          ...historyRef.current
+            .filter((m) => !(m.pending && m.turnId === turn.id))
+            .map((m) =>
+              m.turnId === turn.id ? { ...m, contextOnly: true } : m,
+            ),
+          terminal,
+        ]);
+      }
+      if (streamRafRef.current) cancelAnimationFrame(streamRafRef.current);
+      if (thinkingRafRef.current) cancelAnimationFrame(thinkingRafRef.current);
+      streamRafRef.current = thinkingRafRef.current = 0;
+      stopStream();
+      ctx.services.tts().stop();
+      dismissAsk();
+      setStreaming("");
+      setThinking("");
+      compactingRef.current = false;
+      setCompacting(false);
+      setErr(error?.message ?? null);
+      const backendMayContinue =
+        info?.backendMayContinue ||
+        cancelInfo?.backendMayContinue ||
+        (error as { phase?: string } | undefined)?.phase === "tool";
+      setTurnNotice(
+        backendMayContinue
+          ? "Cancelled in chat; backend tool work may finish at its own deadline."
+          : null,
+      );
+      pendingQueueRef.current.splice(0);
+      isSendingRef.current = false;
+      setSending(false);
+      activeTurnRef.current = null;
+    },
+    [commitHistory, stopStream, ctx, dismissAsk],
+  );
 
   // ─── Sessions (header popover; SessionList.tsx + chat-history.ts) ───
   // Every entry point stops an in-flight turn first: its reply would belong
@@ -527,6 +627,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   useEffect(() => {
     const handler = (req: AskUserRequest) =>
       new Promise<string>((resolve) => {
+        const owner = activeTurnRef.current;
+        if (!owner || !ownsTurn(owner)) { resolve(""); return; }
         // Speak the question through the normal token pipeline so TTS says
         // it (silent cards skip this — the model already spoke its own
         // question in the streamed reply). The ask bubble below renders the
@@ -549,12 +651,14 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
               : `${opts.slice(0, -1).join(", ")}, or ${opts[opts.length - 1]}`;
           onTokenRef.current?.(` Your options: ${spoken}.`);
         }
-        setPendingAsk({ ...req, resolve });
+        const pending = { ...req, resolve, owner };
+        pendingAskRef.current = pending;
+        setPendingAsk(pending);
         if (askTimerRef.current !== null)
           window.clearTimeout(askTimerRef.current);
         askTimerRef.current = window.setTimeout(() => {
           askTimerRef.current = null;
-          answerAskRef.current("");
+          if (pendingAskRef.current?.owner === owner) answerAskRef.current("");
         }, ASK_TIMEOUT_MS);
       });
     setAskUserHandler(handler);
@@ -611,8 +715,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     async (
       wire: ChatMessage[],
       memoryContext: string | undefined,
-      turnSessionId: string | null,
+      turn: PanelTurn,
     ) => {
+      if (!ownsTurn(turn)) return;
+      const turnSessionId = turn.sessionId;
       // `turnSessionId` is the session the request belongs to (the caller
       // reads it from the store right after committing the user message): a
       // mid-turn switch must not land the reply in the new transcript (the
@@ -625,44 +731,75 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       // The reply owner (e.g. the avatar engine) re-registers its shape when
       // its capabilities change; per-turn re-apply state starts clean.
       appliedReplyRef.current = {};
-      onStreamStart();
-      // Live stream buffer, shared with the ask-card handler: a silent card
-      // (the model's own question routed through the card) clears it so the
-      // question renders once — as the ask bubble — and not also as the
-      // tail of every later streamed step. onDone commits result.text, not
-      // this buffer, so clearing it never loses transcript content.
-      streamAccRef.current = "";
+      streamAccRef.current = turn.partial;
       let thought = "";
       const flushStreaming = () => {
         streamRafRef.current = 0;
-        setStreaming(streamAccRef.current);
+        if (ownsTurn(turn)) {
+          setStreaming(streamAccRef.current);
+          commitHistory(pendingCheckpoint(historyRef.current, turn));
+        }
       };
       const flushThinking = () => {
         thinkingRafRef.current = 0;
-        setThinking(thought);
+        if (ownsTurn(turn)) setThinking(thought);
       };
-      await clientRef.current!.chat(
+      const finalizeCancelled = (info?: { backendMayContinue: boolean }) =>
+        finishIncomplete(turn, "interrupted", undefined, info);
+      await turn.client.chat(
         wire,
         {
+          onToolObservation: async (event) => {
+            if (!ownsTurn(turn))
+              throw new DOMException("Turn aborted", "AbortError");
+            const before = turn.record;
+            const existing = before.tools.filter((t) => t.id !== event.id);
+            turn.record = sanitizeTurnRecord({
+              tools: [...existing, event],
+              observationsOmitted: before.observationsOmitted,
+            })!;
+            commitHistory(pendingCheckpoint(historyRef.current, turn));
+            try {
+              await flushChatHistorySave();
+            } catch (error) {
+              // A volatile receipt must not be finalized as durable after a
+              // failed barrier. Keep the prior conservative intent state.
+              turn.record = before;
+              if (ownsTurn(turn))
+                commitHistory(pendingCheckpoint(historyRef.current, turn));
+              throw error;
+            }
+            if (!ownsTurn(turn))
+              throw new DOMException("Turn aborted", "AbortError");
+          },
           onToken: (t) => {
+            if (!ownsTurn(turn)) return;
             streamAccRef.current += t;
+            turn.partial += t;
             if (!streamRafRef.current) {
               streamRafRef.current = requestAnimationFrame(flushStreaming);
             }
             onStreamToken(t);
           },
           onThinking: (t) => {
+            if (!ownsTurn(turn)) return;
             thought += t;
             if (!thinkingRafRef.current) {
               thinkingRafRef.current = requestAnimationFrame(flushThinking);
             }
           },
-          onData: applyReplyData,
+          onData: (data) => {
+            if (ownsTurn(turn)) applyReplyData(data);
+          },
           onUsage: (u) => {
+            if (!ownsTurn(turn)) return;
             lastUsageRef.current = u;
             setUsage(u);
           },
           onDone: (full, reasoning) => {
+            if (!ownsTurn(turn)) return;
+            turn.finalized = true;
+            dismissAsk();
             if (streamRafRef.current) {
               cancelAnimationFrame(streamRafRef.current);
               streamRafRef.current = 0;
@@ -670,87 +807,57 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             if (thinkingRafRef.current) {
               cancelAnimationFrame(thinkingRafRef.current);
               thinkingRafRef.current = 0;
-            }
-            // The user switched sessions mid-turn: the reply belongs to the
-            // session the turn started in — drop it (memory capture and queued
-            // replay too) and just reset the sending state.
-            if (getActiveSessionId() !== turnSessionId) {
-              isSendingRef.current = false;
-              setSending(false);
-              return;
             }
             // Build from live history: an ask_user answer committed mid-turn
             // must survive into the final transcript (base is stale by then).
             // `reasoning` (thinking models) rides on the Msg so later turns
             // replay it — reasoning-requiring servers 400 without it.
             const updated: Msg[] = [
-              ...historyRef.current,
-              { role: "assistant", text: full, ...(reasoning ? { reasoning } : {}) },
+              ...historyRef.current.filter(
+                (m) => !(m.pending && m.turnId === turn.id),
+              ),
+              {
+                role: "assistant",
+                text: full,
+                turnId: turn.id,
+                ...(reasoning ? { reasoning } : {}),
+              },
             ];
             commitHistory(updated);
-            // Memory capture: the reply is stored alongside the user message.
+            setStreaming("");
+            setThinking("");
+            onStreamDone(full);
+            // Keep the ownership slot busy through synchronous message
+            // listeners: re-entrant sends queue instead of overtaking FIFO.
             ctx.events.emit("message", {
               role: "assistant",
               text: full,
               ts: Date.now(),
             });
-            setStreaming("");
-            setThinking("");
+            if (activeTurnRef.current !== turn) return;
+            const queued = pendingQueueRef.current
+              .splice(0)
+              .filter((q) => q.sessionId === turnSessionId);
+            activeTurnRef.current = null;
             isSendingRef.current = false;
             setSending(false);
-            onStreamDone(full);
-            const queued = pendingQueueRef.current.splice(0);
-            if (queued.length > 0) {
-              // Plain texts merge into one message (as before); any queued
-              // message with attachments replays as its own turn so the files
-              // stay attached.
-              if (queued.every((q) => !q.attachments?.length)) {
-                sendTextRef.current(queued.map((q) => q.text).join(" "));
-              } else {
-                for (const q of queued)
-                  void sendTextRef.current(q.text, q.attachments);
-              }
-            }
+            if (getActiveSessionId() !== turnSessionId) return;
+            // Start one queued turn at a time; subsequent items are kept
+            // behind it even when they contain attachments.
+            pendingQueueRef.current.push(...queued.slice(1));
+            if (queued[0])
+              void sendTextRef.current(queued[0].text, queued[0].attachments);
           },
-          onError: (e) => {
-            if (streamRafRef.current) {
-              cancelAnimationFrame(streamRafRef.current);
-              streamRafRef.current = 0;
-            }
-            if (thinkingRafRef.current) {
-              cancelAnimationFrame(thinkingRafRef.current);
-              thinkingRafRef.current = 0;
-            }
-            setErr(e.message);
-            setStreaming("");
-            setThinking("");
-            isSendingRef.current = false;
-            setSending(false);
-            dismissAsk();
-          },
-          onAbort: () => {
-            // User-cancelled: silent reset, no error banner, queue dropped.
-            if (streamRafRef.current) {
-              cancelAnimationFrame(streamRafRef.current);
-              streamRafRef.current = 0;
-            }
-            if (thinkingRafRef.current) {
-              cancelAnimationFrame(thinkingRafRef.current);
-              thinkingRafRef.current = 0;
-            }
-            setStreaming("");
-            setThinking("");
-            isSendingRef.current = false;
-            setSending(false);
-            dismissAsk();
-          },
+          onError: (e) => finishIncomplete(turn, "failed", e),
+          onAbort: finalizeCancelled,
         },
         memoryContext,
       );
     },
     [
       ctx,
-      onStreamStart,
+      ownsTurn,
+      finishIncomplete,
       onStreamToken,
       onStreamDone,
       commitHistory,
@@ -768,10 +875,34 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         answerAskRef.current(text);
         return;
       }
+      // Sending consumes this input draft; late file reads cannot attach
+      // themselves to a later queued goal in the same session.
+      attachmentEpochRef.current++;
       if (isSendingRef.current || compactingRef.current) {
-        pendingQueueRef.current.push({ text, attachments });
+        pendingQueueRef.current.push({
+          text,
+          attachments,
+          sessionId: getActiveSessionId(),
+        });
         return;
       }
+      const client = clientRef.current;
+      if (!client) return;
+      isSendingRef.current = true;
+      setSending(true);
+      setErr(null);
+      setTurnNotice(null);
+      const turn: PanelTurn = {
+        id: crypto.randomUUID(),
+        record: { tools: [], toolContentRetained: false },
+        sessionId: getActiveSessionId(),
+        aborter: new AbortController(),
+        client,
+        finalized: false,
+        partial: "",
+      };
+      activeTurnRef.current = turn;
+      onStreamStart();
       setInput("");
       // Commit first so the bubble appears instantly; memory + compaction
       // happen between commit and turn.
@@ -788,14 +919,16 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       const userMsg: Msg = {
         role: "user",
         text,
+        turnId: turn.id,
         ...(atts ? { attachments: atts } : {}),
       };
       const next: Msg[] = [...prev, userMsg];
-      commitHistory(next);
+      commitHistory(pendingCheckpoint(next, turn));
       // The message belongs to the session active AFTER the commit — the store
       // auto-creates one when none exists, so read the id from the store
       // (synchronous) instead of render state (which lags until the re-render).
       const sendSessionId = getActiveSessionId();
+      turn.sessionId = sendSessionId;
       // Memory plugin integration (see ./net/memory.ts): the capture event
       // lands in the memory plugin's vector store, and its recall block for
       // this message rides in the system prompt. Both degrade to no-ops when
@@ -809,78 +942,111 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         text: memoryText,
         ts: Date.now(),
       });
-      const memoryContext = await fetchMemoryContext(memoryText);
-      // The user switched sessions while the recall fetch was in flight: the
-      // message already sits in its own session's transcript — don't continue
-      // this turn (or a compact re-commit) into the new one.
-      if (getActiveSessionId() !== sendSessionId) return;
-      // Auto-compact (net/compact.ts): project this turn's context fill and,
-      // at COMPACT_THRESHOLD of the configured window, summarize older
-      // history first. Any failure just logs — the uncompacted wire still
-      // goes out, chat never blocks on a summary. Attachments count at their
-      // flat per-kind estimates (context.ts), not their base64 length.
-      let base = prev;
-      const attTokens = (atts ?? []).reduce(
-        (k, a) =>
-          k + attachmentTokenEstimate(a.mime, a.dataBase64 ?? "", a.frames),
-        0,
-      );
-      const lastIn = lastUsageRef.current?.inputTokens ?? 0;
-      const projected =
-        lastIn > 0
-          ? lastIn + estimateTokens(text) + attTokens
-          : estimateContextTokens(
-              buildWire(base),
-              buildSystemPrompt(persona, memoryContext),
-              memoryContext,
-            ) +
-            estimateTokens(text) +
-            attTokens;
-      if (
-        api.autoCompact &&
-        api.contextWindow > 0 &&
-        projected / api.contextWindow >= COMPACT_THRESHOLD
-      ) {
-        const split = splitForCompact(base);
-        if (split) {
-          compactingRef.current = true;
-          setCompacting(true);
-          try {
-            const summary = await clientRef.current!.complete(
-              summarizeMessages(split.older),
-              AbortSignal.timeout(COMPACT_TIMEOUT_MS),
-            );
-            // Switched sessions while the summary was in flight: leave the
-            // old transcript as it is (still uncompacted) instead of
-            // re-committing its history into the new session.
-            if (getActiveSessionId() !== sendSessionId) return;
-            base = applyCompact(base, split, summary);
-            // The old fill died with the summarized messages; the estimate
-            // path takes over until the next server-reported usage.
-            lastUsageRef.current = null;
-            setUsage(null);
-            // Re-commit so the transcript shows the compact marker ahead of
-            // the new message.
-            commitHistory([...base, userMsg]);
-          } catch (e) {
-            ctx.log.warn(
-              `auto-compact failed (continuing uncompacted): ${
-                e instanceof Error ? e.message : String(e)
-              }`,
-            );
-          } finally {
-            compactingRef.current = false;
-            setCompacting(false);
+      try {
+        const memoryContext = await fetchMemoryContext(memoryText);
+        // The user switched sessions while the recall fetch was in flight: the
+        // message already sits in its own session's transcript — don't continue
+        // this turn (or a compact re-commit) into the new one.
+        if (!ownsTurn(turn)) return;
+        // Auto-compact (net/compact.ts): project this turn's context fill and,
+        // at COMPACT_THRESHOLD of the configured window, summarize older
+        // history first. Any failure just logs — the uncompacted wire still
+        // goes out, chat never blocks on a summary. Attachments count at their
+        // flat per-kind estimates (context.ts), not their base64 length.
+        let base = prev;
+        const attTokens = (atts ?? []).reduce(
+          (k, a) =>
+            k + attachmentTokenEstimate(a.mime, a.dataBase64 ?? "", a.frames),
+          0,
+        );
+        const lastIn = lastUsageRef.current?.inputTokens ?? 0;
+        const projected =
+          lastIn > 0
+            ? lastIn + estimateTokens(text) + attTokens
+            : estimateContextTokens(
+                buildWire(base),
+                buildSystemPrompt(persona, memoryContext),
+                memoryContext,
+              ) +
+              estimateTokens(text) +
+              attTokens;
+        if (
+          api.autoCompact &&
+          api.contextWindow > 0 &&
+          projected / api.contextWindow >= COMPACT_THRESHOLD
+        ) {
+          const split = splitForCompact(base);
+          if (split) {
+            compactingRef.current = true;
+            setCompacting(true);
+            try {
+              const summaryAbort = new AbortController();
+              const forwardAbort = () => summaryAbort.abort();
+              turn.aborter.signal.addEventListener("abort", forwardAbort, {
+                once: true,
+              });
+              const summaryTimer = setTimeout(
+                () => summaryAbort.abort(),
+                COMPACT_TIMEOUT_MS,
+              );
+              let summary: string;
+              try {
+                summary = await turn.client.complete(
+                  summarizeMessages(split.older),
+                  summaryAbort.signal,
+                );
+              } finally {
+                clearTimeout(summaryTimer);
+                turn.aborter.signal.removeEventListener("abort", forwardAbort);
+              }
+              // Switched sessions while the summary was in flight: leave the
+              // old transcript as it is (still uncompacted) instead of
+              // re-committing its history into the new session.
+              if (!ownsTurn(turn)) return;
+              base = applyCompact(base, split, summary);
+              // The old fill died with the summarized messages; the estimate
+              // path takes over until the next server-reported usage.
+              lastUsageRef.current = null;
+              setUsage(null);
+              // Re-commit so the transcript shows the compact marker ahead of
+              // the new message.
+              commitHistory(pendingCheckpoint([...base, userMsg], turn));
+            } catch (e) {
+              if (!ownsTurn(turn)) return;
+              ctx.log.warn(
+                `auto-compact failed (continuing uncompacted): ${
+                  e instanceof Error ? e.message : String(e)
+                }`,
+              );
+            } finally {
+              if (ownsTurn(turn)) {
+                compactingRef.current = false;
+                setCompacting(false);
+              }
+            }
           }
         }
+        if (!ownsTurn(turn)) return;
+        await runTurn(buildWire([...base, userMsg]), memoryContext, turn);
+      } catch (e) {
+        if (ownsTurn(turn))
+          finishIncomplete(
+            turn,
+            "failed",
+            e instanceof Error ? e : new Error(String(e)),
+          );
       }
-      await runTurn(
-        buildWire([...base, userMsg]),
-        memoryContext,
-        sendSessionId,
-      );
     },
-    [ctx, api, persona, runTurn, commitHistory],
+    [
+      ctx,
+      api,
+      persona,
+      runTurn,
+      commitHistory,
+      ownsTurn,
+      finishIncomplete,
+      onStreamStart,
+    ],
   );
 
   /** Read picked/pasted files into pending chips; rejections surface in the
@@ -888,8 +1054,11 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const onFilesPicked = useCallback(
     async (files: File[]) => {
       if (!files.length) return;
+      const epoch = attachmentEpochRef.current;
+      const sessionId = getActiveSessionId();
       const queuedBytes = pending.reduce((n, a) => n + a.base64.length, 0);
       const { attachments, errors } = await readAttachments(files, queuedBytes);
+      if (epoch !== attachmentEpochRef.current || sessionId !== getActiveSessionId()) return;
       setErr((e) => {
         const combined = [...(e ? [e] : []), ...errors].join(" · ");
         return combined || null;
@@ -904,13 +1073,20 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   }, []);
 
   const stop = useCallback(() => {
-    if (!isSendingRef.current) return;
+    attachmentEpochRef.current++;
     pendingQueueRef.current.splice(0);
-    // Halt in-flight chat speech (host App.tsx stopChatSpeech).
+    const turn = activeTurnRef.current;
+    if (turn && !turn.finalized) { finishIncomplete(turn, "interrupted"); return; }
+    // A re-entrant session switch may arrive during completed-message
+    // notification. Retire that completed owner without another boundary.
+    if (turn) {
+      turn.aborter.abort(); turn.client.cancel();
+      activeTurnRef.current = null;
+      isSendingRef.current = false; setSending(false);
+    }
     stopStream();
     ctx.services.tts().stop();
-    clientRef.current?.cancel();
-  }, [ctx, stopStream]);
+  }, [ctx, stopStream, finishIncomplete]);
 
   stopRef.current = stop;
 
@@ -1315,12 +1491,12 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       )}
       <div className="cp-msgs" ref={msgsRef}>
         {history.map((m, i) =>
-          m.role === "system" ? (
+          m.pending ? null : m.role === "system" ? (
             <div key={i} className="cp-compact-note" title={m.text}>
               ⚡ Earlier messages compacted into a summary — they stay here but
               are no longer sent
             </div>
-          ) : (
+          ) : m.completion && !m.text.trim() ? null : (
             <MessageBubble
               key={i}
               role={m.role}
@@ -1411,6 +1587,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         )}
         {err && <div className="cp-err">{err}</div>}
       </div>
+      {turnNotice && <div className="cp-turn-notice" role="status">{turnNotice}</div>}
       <ChatInput
         value={input}
         onChange={setInput}

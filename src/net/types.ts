@@ -7,6 +7,7 @@
 // ./reply.ts) and is forwarded to that contribution's `apply`.
 
 import type { ToolBudgetPolicy } from "./loop";
+import type { ToolObservation } from "../turn-journal";
 import type { ChatMessage } from "./protocol";
 
 export type ProviderKind = "openai" | "anthropic" | "gemini";
@@ -27,6 +28,7 @@ export type ProviderConfig = {
 export type TurnPhase = "model" | "tool" | "human";
 
 export type ProviderRequest = {
+  onToolObservation?: (event: ToolObservation) => void | Promise<void>;
   onPhase?: (phase: TurnPhase) => void;
   /** Protocol/stream activity, distinct from visible text. */
   onProgress?: () => void;

@@ -1,3 +1,4 @@
+import type { ToolObservation } from "../turn-journal";
 // Provider router adapted from the host: owns one chat turn and its phase
 // deadlines. Reply data stays generic through ./types.
 
@@ -9,6 +10,7 @@ import { createProvider } from "./providers";
 import { InlineReasoningSplitter, stripInlineReasoning } from "./reasoning";
 
 export type ClientEvents = {
+  onToolObservation?: (event: ToolObservation) => void | Promise<void>;
   /** Reply text only: inline reasoning is display-only, never TTS. */
   onToken: (text: string) => void;
   /** Reasoning deltas from thinking models; display only, never spoken. */
@@ -129,6 +131,7 @@ export class RouterClient {
       if (!current()) return;
       const result = await Promise.race([this.provider.chat({
         messages, signal: ac.signal, memoryContext: memoryContext || undefined,
+        onToolObservation: (event) => { if (!current()) throw new DOMException("Turn aborted", "AbortError"); return h.onToolObservation?.(event); },
         onPhase: (phase) => { if (current()) budget.setPhase(phase); },
         onProgress: () => { if (current()) budget.progress(); },
         onToken: (t) => { if (current()) { budget.progress(); emitSplit(speech.push(t)); } },

@@ -45,10 +45,23 @@ export type MsgAttachment = {
   frames?: VideoFrame[];
 };
 
+import { type TurnRecord, boundedText, sanitizeTurnRecord } from "./turn-journal";
+export type { ToolObservation, TurnRecord } from "./turn-journal";
+
 export type Msg = {
   role: "user" | "assistant" | "system";
   text: string;
-  kind?: "compact";
+  kind?: "compact" | "turn-context";
+  /** Lifecycle metadata, never a spoken/stored assistant utterance. */
+  completion?: "interrupted" | "failed";
+  turnId?: string;
+  /** Original turn entries stay visible, but a self-contained terminal record
+   * supplies model context after interruption, even across trim/compaction. */
+  contextOnly?: boolean;
+  /** Durable silent journal; recovered as interrupted on cold load. */
+  pending?: boolean;
+  pendingTruncated?: boolean;
+  turnRecord?: TurnRecord;
   attachments?: MsgAttachment[];
   /** Assistant only: the model's reasoning_content from thinking models.
    *  Display-only today, but kept so later turns replay it — some
@@ -57,6 +70,57 @@ export type Msg = {
    *  net/providers/openai.ts padMissingReasoning). */
   reasoning?: string;
 };
+
+/** Preserve actual output separately from normal interruption state. */
+export function interruptedReply(partialText: string): Msg {
+  return { role: "assistant", text: partialText, completion: "interrupted" };
+}
+
+export function failedReply(partialText: string): Msg {
+  return { role: "assistant", text: partialText, completion: "failed" };
+}
+
+/** Unfinished replies are not completed memories, including restart backfill. */
+export function isMemoryMessage(m: Msg): boolean {
+  return m.role !== "system" && !m.completion && !!m.text.trim();
+}
+
+function sanitizeCompletion(m: Msg): Msg {
+  const {
+    completion: raw,
+    turnRecord,
+    turnId,
+    contextOnly,
+    pending: _pending,
+    ...rest
+  } = m;
+  const association = {
+    ...(typeof turnId === "string" && turnId ? { turnId } : {}),
+    ...(contextOnly === true ? { contextOnly: true } : {}),
+  };
+  if (m.role !== "assistant") return { ...rest, ...association };
+  let completion = raw === "interrupted" || raw === "failed" ? raw : undefined;
+  let text = m.text;
+  // Migrate only the exact suffix emitted by the older interruption implementation. User
+  // quotes and markers inside a completed sentence remain ordinary text.
+  for (const [marker, status] of [
+    ["[Response interrupted by user.]", "interrupted"],
+    ["[Response failed before completion.]", "failed"],
+  ] as const) {
+    if (!completion && (text === marker || text.endsWith("\n\n" + marker))) {
+      completion = status;
+      text = text.slice(0, -marker.length).replace(/\n\n$/, "");
+    }
+  }
+  const validRecord = sanitizeTurnRecord(turnRecord);
+  return {
+    ...rest,
+    ...association,
+    text,
+    ...(completion ? { completion } : {}),
+    ...(completion && validRecord ? { turnRecord: validRecord } : {}),
+  };
+}
 
 export const MAX_STORED_MSGS = 100;
 
@@ -146,6 +210,7 @@ function notifySessions(): void {
  *  storage returns). */
 export function sanitize(parsed: unknown): Msg[] {
   if (!Array.isArray(parsed)) return [];
+  const recovered = new Set(parsed.filter(m => m && m.pending === true && typeof m.turnId === "string").map(m => m.turnId));
   return parsed
     .filter((m): m is Msg => {
       if (!m || typeof m !== "object" || typeof (m as Msg).text !== "string") {
@@ -157,6 +222,8 @@ export function sanitize(parsed: unknown): Msg[] {
       if (role === "system") return (m as Msg).kind === "compact";
       return role === "user" || role === "assistant";
     })
+    .map(m => recovered.has(m.turnId) && !m.pending ? { ...m, contextOnly: true } : m)
+    .map(sanitizeCompletion)
     .map(sanitizeAttachments)
     .slice(-MAX_STORED_MSGS);
 }
@@ -380,7 +447,7 @@ function scheduleSave(msgs: Msg[]): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    flushChatHistorySave();
+    void flushChatHistorySave().catch(() => ctxRef?.log.warn("chat history save failed"));
   }, SAVE_DEBOUNCE_MS);
 }
 
@@ -472,7 +539,7 @@ export function saveChatHistory(msgs: Msg[]): Promise<void> {
  *  session carries its first message. */
 export function newChatSession(): void {
   if (!hydrated) return;
-  flushChatHistorySave();
+  void flushChatHistorySave().catch(() => ctxRef?.log.warn("chat history save failed"));
   if (activeId && snapshot.length === 0) return;
   const meta: SessionMeta = {
     id: genId(),
@@ -495,6 +562,7 @@ export function switchChatSession(id: string): void {
   if (!hydrated || id === activeId) return;
   if (!sessions.some((s) => s.id === id)) return;
   const flushed = flushChatHistorySave();
+  void flushed.catch(() => ctxRef?.log.warn("chat history save failed"));
   // Leaving a transient empty session behind: drop it, it was never
   // persisted and there is nothing to come back to.
   if (activeId && snapshot.length === 0 && !persistedIds.has(activeId)) {
@@ -662,7 +730,12 @@ export function stripAttachmentsForPersist(msgs: Msg[]): Msg[] {
   let budget = PERSIST_KEEP_BUDGET_BASE64;
   const out: Msg[] = [];
   for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
+    const original = msgs[i];
+    const record = sanitizeTurnRecord(original.turnRecord);
+    const text = original.pending ? boundedText(original.text, 4096) : original.text;
+    const { turnRecord: _record, ...plain } = original;
+    const m: Msg = { ...plain, text, ...(record ? {turnRecord:record} : {}),
+      ...(text !== original.text ? {pendingTruncated:true} : {}) };
     const hasData = m.role === "user" && m.attachments?.some((a) => attachmentCost(a) > 0);
     if (!hasData) {
       out.unshift(m);
@@ -710,7 +783,7 @@ function startMemoryBackfill(ctx: PluginContext): void {
     // the summary paraphrases messages the store already has.
     const now = Date.now();
     pending.forEach((m, i) => {
-      if (m.role === "system") return;
+      if (!isMemoryMessage(m)) return;
       ctx.events.emit("message", {
         role: m.role,
         text: m.text,
