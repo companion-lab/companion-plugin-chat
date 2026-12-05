@@ -57,17 +57,10 @@ export function canStream(res: Response): boolean {
   return !!res.body && typeof res.body.getReader === "function";
 }
 
-/** Only a declared event-stream response uses the SSE parser. Compatible
- * servers may return ordinary JSON as text/plain or without Content-Type. */
+/** Declared SSE predicate for bounded unreadable-transport fallback.
+ * Readable bodies with ambiguous headers use selectResponseFormat instead. */
 export function responseIsEventStream(res: Response): boolean {
   return /^\s*text\/event-stream(?:\s*;|\s*$)/i.test(res.headers?.get("content-type") ?? "");
-}
-
-/** A declared SSE body cannot be deserialized as JSON when streaming is
- * unavailable. Call after any supported non-stream transport fallback. */
-export function assertSseReadable(res: Response, readable: boolean): void {
-  if (!readable && responseIsEventStream(res))
-    throw new Error("SSE response body is not readable");
 }
 
 export async function throwIfHttpError(res: Response): Promise<void> {

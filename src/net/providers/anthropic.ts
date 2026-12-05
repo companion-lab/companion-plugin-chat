@@ -1,3 +1,4 @@
+import { selectResponseFormat, requireSseData } from "../response-format";
 import type {
   Provider,
   ProviderConfig,
@@ -40,7 +41,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsEventStream, assertSseReadable, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsEventStream, throwIfHttpError } from "../fetch";
 import { anthropicToolResultBlocks, anthropicAttachmentBlocks, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse, extractPartialText } from "../sse";
 
@@ -157,7 +158,7 @@ export class AnthropicProvider implements Provider {
         } : {}),
       };
 
-      const res = await doFetch(`${base}/v1/messages`, {
+      let res = await doFetch(`${base}/v1/messages`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -199,8 +200,9 @@ export class AnthropicProvider implements Provider {
         step--;
         continue;
       }
-      assertSseReadable(res, canStream(res));
-      const jsonResponse = responseIsEventStream(res) ? null : await res.json();
+      const selected = await selectResponseFormat(res,signal,onProgress);
+      res = selected.response;
+      const jsonResponse = selected.sse ? null : await res.json();
       type Block = {
         kind: "avatar" | "mcp" | "text" | "thinking";
         id: string;
@@ -212,6 +214,7 @@ export class AnthropicProvider implements Provider {
       const st = { emitted: "" };
       let stepIn = 0;
       let stepOut = 0;
+      let parsedFrames = 0;
       const consume = (data: string) => {
         onProgress?.();
         let chunk: any;
@@ -220,6 +223,7 @@ export class AnthropicProvider implements Provider {
         } catch {
           return;
         }
+        parsedFrames++;
         if (chunk?.type === "message_start") {
           const n = Number(chunk.message?.usage?.input_tokens);
           if (Number.isFinite(n)) stepIn = n;
@@ -278,6 +282,7 @@ export class AnthropicProvider implements Provider {
         }
       } else {
         await readSse(res, signal, consume);
+        requireSseData(parsedFrames);
       }
       if (stepIn || stepOut) {
         lastUsage = {
@@ -509,7 +514,7 @@ export class AnthropicProvider implements Provider {
       stream: false,
     };
     if (hasSystem) body.system = msgText(messages[0]);
-    const res = await doFetch(`${base}/v1/messages`, {
+    let res = await doFetch(`${base}/v1/messages`, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -519,14 +524,17 @@ export class AnthropicProvider implements Provider {
       const t = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
     }
-    assertSseReadable(res, canStream(res));
-    if (responseIsEventStream(res)) {
-      let text = "";
+    const selected = await selectResponseFormat(res,signal);
+    res = selected.response;
+    if (selected.sse) {
+      let text = "", frames = 0;
       await readSse(res,signal,data=>{
         const chunk = JSON.parse(data);
+        frames++;
         if (chunk.type === "content_block_start" && chunk.content_block?.type === "text") text += chunk.content_block.text || "";
         if (chunk.type === "content_block_delta" && chunk.delta?.type === "text_delta") text += chunk.delta.text || "";
       });
+      requireSseData(frames);
       return text;
     }
     const raw = await res.json();

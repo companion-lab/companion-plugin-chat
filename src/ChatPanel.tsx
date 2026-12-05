@@ -662,7 +662,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             lastUsageRef.current = u;
             setUsage(u);
           },
-          onDone: (full) => {
+          onDone: (full, reasoning) => {
             if (streamRafRef.current) {
               cancelAnimationFrame(streamRafRef.current);
               streamRafRef.current = 0;
@@ -681,9 +681,11 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             }
             // Build from live history: an ask_user answer committed mid-turn
             // must survive into the final transcript (base is stale by then).
+            // `reasoning` (thinking models) rides on the Msg so later turns
+            // replay it — reasoning-requiring servers 400 without it.
             const updated: Msg[] = [
               ...historyRef.current,
-              { role: "assistant", text: full },
+              { role: "assistant", text: full, ...(reasoning ? { reasoning } : {}) },
             ];
             commitHistory(updated);
             // Memory capture: the reply is stored alongside the user message.

@@ -12,7 +12,7 @@ export type TurnDeadlinePolicy = {
 export const DEFAULT_TURN_DEADLINE_POLICY: Readonly<TurnDeadlinePolicy> = Object.freeze({
   firstProgressMs: 180_000,
   stalledStreamMs: 60_000,
-  toolOperationMs: 60_000,
+  toolOperationMs: 300_000,
   // ask_user has its own 300s backstop; allow its normal skip result first.
   humanWaitMs: 330_000,
   activeTurnMs: 600_000,
@@ -79,6 +79,7 @@ export class TurnDeadlineBudget {
     this.expire(e);
   }
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.phaseTimer);
     clearTimeout(this.activeTimer);

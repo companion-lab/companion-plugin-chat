@@ -48,6 +48,11 @@ export type ProviderRequest = {
 
 export type ProviderResult = {
   text: string;
+  /** The final step's reasoning text from thinking models (reasoning_content
+   *  and friends). Persisted on the assistant Msg so later turns can replay
+   *  it — some OpenAI-compatible servers (GLM/Z.ai) reject history whose
+   *  assistant messages don't carry it back. Absent for non-thinking models. */
+  reasoning?: string;
   /** Extra structured fields from the reply (empty when no reply
    *  contribution is active). Forwarded to the contribution's apply. */
   data: Record<string, unknown>;

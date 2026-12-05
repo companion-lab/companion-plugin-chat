@@ -21,6 +21,10 @@ export type ChatAttachment = {
 export type ChatMessage = {
   role: "system" | "user" | "assistant" | "tool";
   content: string | ChatContentPart[] | null;
+  /** Reasoning text from thinking models, replayed with assistant history.
+   *  OpenAI-compatible providers map it to `reasoning_content`; servers that
+   *  don't know the field ignore it (Anthropic/Gemini never read it). */
+  reasoning?: string;
   attachments?: ChatAttachment[];
   tool_calls?: Array<{
     id: string;

@@ -125,9 +125,17 @@ function mergeSameRole(msgs: ChatMessage[]): ChatMessage[] {
     ) {
       const prevText = typeof prev.content === "string" ? prev.content : "";
       const nextText = typeof m.content === "string" ? m.content : "";
+      const mergedReasoning = [prev.reasoning, m.reasoning].filter(
+        (r): r is string => typeof r === "string" && r.length > 0,
+      );
       out[out.length - 1] = {
         ...prev,
         content: prevText ? `${prevText}\n${nextText}` : nextText,
+        // Merged = one message on the wire; the reasonings concatenate so
+        // reasoning-requiring servers (GLM/Z.ai) still see the field.
+        ...(mergedReasoning.length
+          ? { reasoning: mergedReasoning.join("\n\n") }
+          : {}),
       } as ChatMessage;
       continue;
     }
@@ -143,7 +151,13 @@ function mergeSameRole(msgs: ChatMessage[]): ChatMessage[] {
 function wireMessage(m: Msg): ChatMessage {
   const atts = m.role === "user" ? m.attachments : undefined;
   if (!atts?.length) {
-    return { role: m.role, content: m.text } as ChatMessage;
+    // Assistant reasoning rides on the wire (ChatMessage.reasoning) so
+    // OpenAI-compatible providers can replay it as reasoning_content.
+    return {
+      role: m.role,
+      content: m.text,
+      ...(m.role === "assistant" && m.reasoning ? { reasoning: m.reasoning } : {}),
+    } as ChatMessage;
   }
   let text = m.text;
   const live: ChatAttachment[] = [];
@@ -184,6 +198,8 @@ export function estimateContextTokens(
       (n, m) =>
         n +
         estimateTokens(msgContentText(m.content)) +
+        // Replayed reasoning is real input tokens on the next request.
+        estimateTokens(typeof m.reasoning === "string" ? m.reasoning : "") +
         (m.attachments ?? []).reduce(
           (k, a) => k + attachmentTokenEstimate(a.mime, a.base64, a.frames),
           0,

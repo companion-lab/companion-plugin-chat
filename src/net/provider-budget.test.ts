@@ -7,7 +7,6 @@ vi.mock("./fetch", () => ({
   doFetch: mocks.fetch,
   canStream: () => false,
   responseIsEventStream: () => false,
-  assertSseReadable: () => {},
 }));
 vi.mock("./tools", () => ({
   fetchMcpTools: async () => [{ qualified: "catalog__read", name: "read", description: "Read synthetic data", parameters: { type: "object" } }],
@@ -17,6 +16,7 @@ vi.mock("./tools", () => ({
   execMcpCall: mocks.execute,
   isToolDisabled: () => false,
 }));
+vi.mock("./response-format",()=>({selectResponseFormat:async(response:any)=>({response,sse:false}),requireSseData:()=>{}}));
 vi.mock("./ask-user", () => ({
   askUserTool: () => ({ qualified: "builtin__ask_user", name: "ask_user", description: "Ask" }),
 }));

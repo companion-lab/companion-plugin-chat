@@ -1,3 +1,4 @@
+import { selectResponseFormat, requireSseData } from "../response-format";
 import type {
   Provider,
   ProviderConfig,
@@ -39,7 +40,7 @@ import {
   toGeminiSchema,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsEventStream, assertSseReadable, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsEventStream, throwIfHttpError } from "../fetch";
 import { geminiToolResultParts, geminiAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse } from "../sse";
 
@@ -147,7 +148,7 @@ export class GeminiProvider implements Provider {
       };
 
       const streamUrl = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:${streamDisabled ? "generateContent?" : "streamGenerateContent?alt=sse&"}key=${key}`;
-      const res = await doFetch(streamUrl, {
+      let res = await doFetch(streamUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -189,8 +190,9 @@ export class GeminiProvider implements Provider {
         step--;
         continue;
       }
-      assertSseReadable(res, canStream(res));
-      const jsonResponse = responseIsEventStream(res) ? null : await res.json();
+      const selected = await selectResponseFormat(res,signal,onProgress);
+      res = selected.response;
+      const jsonResponse = selected.sse ? null : await res.json();
       let accText = "";
       // Thought summaries stream as their own parts; keep them out of the
       // reply text (they must not reach TTS or the final reply parse).
@@ -201,6 +203,7 @@ export class GeminiProvider implements Provider {
       const st = { emitted: "" };
       let stepIn = 0;
       let stepOut = 0;
+      let parsedFrames = 0;
       const consume = (data: string) => {
         onProgress?.();
         let chunk: any;
@@ -209,6 +212,7 @@ export class GeminiProvider implements Provider {
         } catch {
           return;
         }
+        parsedFrames++;
         const um = chunk?.usageMetadata;
         if (um && typeof um === "object") {
           const p = Number(um.promptTokenCount);
@@ -244,7 +248,7 @@ export class GeminiProvider implements Provider {
         }
       };
       if (jsonResponse) consume(JSON.stringify(jsonResponse));
-      else await readSse(res, signal, consume);
+      else { await readSse(res, signal, consume); requireSseData(parsedFrames); }
       emitFinalText(accText, st, onToken, kinds);
       if (stepIn || stepOut) {
         lastUsage = {
@@ -403,7 +407,7 @@ export class GeminiProvider implements Provider {
       };
     }
     const url = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:generateContent?key=${encodeURIComponent(this.cfg.apiKey)}`;
-    const res = await doFetch(url, {
+    let res = await doFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -413,14 +417,17 @@ export class GeminiProvider implements Provider {
       const t = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
     }
-    assertSseReadable(res, canStream(res));
-    if (responseIsEventStream(res)) {
-      let text = "";
+    const selected = await selectResponseFormat(res,signal);
+    res = selected.response;
+    if (selected.sse) {
+      let text = "", frames = 0;
       await readSse(res,signal,data=>{
         const chunk = JSON.parse(data);
+        frames++;
         for (const part of chunk?.candidates?.[0]?.content?.parts ?? [])
           if (typeof part.text === "string" && !part.thought) text += part.text;
       });
+      requireSseData(frames);
       return text;
     }
     const raw = await res.json();

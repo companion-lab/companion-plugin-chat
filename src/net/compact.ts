@@ -66,7 +66,14 @@ export function summarizeMessages(older: Msg[]): ChatMessage[] {
         content: `[Summary of an even earlier part of the conversation]\n${m.text}`,
       });
     } else {
-      msgs.push({ role: m.role, content: m.text } as ChatMessage);
+      // Reasoning rides along: reasoning-requiring servers (GLM/Z.ai)
+      // reject the summarize request without it. complete() pads legacy
+      // entries that predate reasoning capture (openai.ts).
+      msgs.push({
+        role: m.role,
+        content: m.text,
+        ...(m.role === "assistant" && m.reasoning ? { reasoning: m.reasoning } : {}),
+      } as ChatMessage);
     }
   }
   // Merge consecutive same-role messages — some APIs (Anthropic) are
@@ -81,6 +88,10 @@ export function summarizeMessages(older: Msg[]): ChatMessage[] {
       typeof m.content === "string"
     ) {
       last.content = `${last.content}\n\n${m.content}`;
+      const rs = [last.reasoning, m.reasoning].filter(
+        (r): r is string => typeof r === "string" && r.length > 0,
+      );
+      if (rs.length) last.reasoning = rs.join("\n\n");
     } else {
       out.push(m);
     }

@@ -1,4 +1,4 @@
-// Port of the host's app/src/net/ask-user.ts (unchanged): the chat-owned
+// Port of the host's app/src/net/ask-user.ts with bounded wait cleanup: the chat-owned
 // clarifying-question tool. The question surfaces as a card in the chat
 // panel; the user's answer comes back as the tool result and the loop
 // continues. It never crosses the plugin wire — execMcpCall() intercepts it
