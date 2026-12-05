@@ -1,12 +1,17 @@
-// Port of the host's app/src/net/ws.ts (unchanged apart from the reply
-// `data` record now coming from ./types instead of typed Emotion/Motion).
+// Port of the host's app/src/net/ws.ts, changed in two places: the reply
+// `data` record comes from ./types instead of typed Emotion/Motion, and
+// chat() guards the spoken token stream against inline reasoning
+// (./reasoning.ts).
 
 import type { ChatMessage } from "./protocol";
 import type { ProviderUsage } from "./types";
 import type { Provider, ProviderConfig, ProviderKind } from "./providers";
 import { createProvider } from "./providers";
+import { InlineReasoningSplitter, stripInlineReasoning } from "./reasoning";
 
 export type ClientEvents = {
+  /** Reply text only, token by token — never reasoning (see the speech
+   *  guard in RouterClient.chat). TTS reads this stream. */
   onToken: (text: string) => void;
   /** Reasoning deltas from thinking models; display only, never spoken. */
   onThinking?: (t: string) => void;
@@ -14,7 +19,8 @@ export type ClientEvents = {
    *  reply contribution). Fired mid-stream as inline tags resolve, then once
    *  more with the final record — the consumer dedups per key. */
   onData: (data: Record<string, unknown>) => void;
-  onDone: (fullText: string) => void;
+  /** `fullText` is the final reply with its reasoning left out. */
+  onDone: (fullText: string, reasoning?: string) => void;
   onError: (e: Error) => void;
   /** Fired instead of onDone/onError when cancel() aborts the stream. */
   onAbort?: () => void;
@@ -68,13 +74,24 @@ export class RouterClient {
       console.log("[llm]   " + m.role + ": " + JSON.stringify(c));
     }
 
+    // Speech guard: TTS reads onToken, so no reasoning may ride it. The
+    // providers already send the dedicated reasoning fields to onThinking;
+    // servers that inline the reasoning in the content (`<think>…</think>`)
+    // are split apart here, where every spoken token passes whatever the
+    // provider. One splitter per turn: it carries across the steps of a
+    // tool loop, where a thinking model reasons again before each reply.
+    const speech = new InlineReasoningSplitter();
     let result;
     try {
       result = await this.provider.chat({
         messages,
         signal: ac.signal,
         memoryContext: memoryContext || undefined,
-        onToken: (t) => h.onToken(t),
+        onToken: (t) => {
+          const out = speech.push(t);
+          if (out.reasoning) h.onThinking?.(out.reasoning);
+          if (out.text) h.onToken(out.text);
+        },
         onThinking: (t) => h.onThinking?.(t),
         onData: (d) => {
           if (d && Object.keys(d).length) h.onData(d);
@@ -91,8 +108,16 @@ export class RouterClient {
       if (this.aborter === ac) this.aborter = null;
     }
 
+    // A "<" as the very last character is held back as a possible tag start;
+    // it is text after all.
+    const tail = speech.flush();
+    if (tail.reasoning) h.onThinking?.(tail.reasoning);
+    if (tail.text) h.onToken(tail.text);
+
     console.log("[llm] ── response ──");
-    console.log("[llm] text:    " + JSON.stringify(result.text));
+    // The transcript gets the same cut as the speech: the reply, not the reasoning.
+    const text = stripInlineReasoning(result.text);
+    console.log("[llm] text:    " + JSON.stringify(text));
     const dataKeys = Object.keys(result.data ?? {});
     if (dataKeys.length) console.log("[llm] data:    " + JSON.stringify(result.data));
     if (result.mcpCalls.length) console.log("[llm] mcp:     " + result.mcpCalls.join(", "));
@@ -102,7 +127,7 @@ export class RouterClient {
     if (result.usage) h.onUsage?.(result.usage);
     if (result.data && Object.keys(result.data).length) h.onData(result.data);
     h.onMcpCalls?.(result.mcpCalls);
-    h.onDone(result.text);
+    h.onDone(text, result.reasoning);
   }
 
   /** Plain completion (history compaction — net/compact.ts): no tools, no

@@ -190,6 +190,44 @@ describe("buildWire", () => {
   });
 });
 
+describe("buildWire reasoning passthrough", () => {
+  it("carries assistant reasoning onto the wire message", () => {
+    const history: Msg[] = [
+      { role: "user", text: "hi" },
+      { role: "assistant", text: "yo", reasoning: "thought hard" },
+    ];
+    expect(buildWire(history)).toEqual([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "yo", reasoning: "thought hard" },
+    ]);
+  });
+
+  it("never attaches reasoning to non-assistant messages", () => {
+    const history: Msg[] = [{ role: "user", text: "hi", reasoning: "nope" }];
+    expect(buildWire(history)).toEqual([{ role: "user", content: "hi" }]);
+  });
+
+  it("concatenates reasonings when same-role neighbors merge", () => {
+    const history: Msg[] = [
+      { role: "assistant", text: "one", reasoning: "a" },
+      { role: "assistant", text: "two", reasoning: "b" },
+    ];
+    expect(buildWire(history)).toEqual([
+      { role: "assistant", content: "one\ntwo", reasoning: "a\n\nb" },
+    ]);
+  });
+
+  it("merges a reasoning-less neighbor without inventing the field", () => {
+    const history: Msg[] = [
+      { role: "assistant", text: "one", reasoning: "a" },
+      { role: "assistant", text: "two" },
+    ];
+    expect(buildWire(history)).toEqual([
+      { role: "assistant", content: "one\ntwo", reasoning: "a" },
+    ]);
+  });
+});
+
 describe("estimateContextTokens", () => {
   it("counts attachments at flat per-kind figures, not base64 length", () => {
     const wire = buildWire([
@@ -207,5 +245,13 @@ describe("estimateContextTokens", () => {
     ]);
     // "[attached file: old.png (image/png)]" = 36 chars → 9 tokens.
     expect(estimateContextTokens(wire, "")).toBe(9);
+  });
+
+  it("counts replayed reasoning as input text", () => {
+    const wire = buildWire([
+      { role: "assistant", text: "yo", reasoning: "x".repeat(40) },
+    ]);
+    // "yo" → 1 token, 40 chars of reasoning → 10.
+    expect(estimateContextTokens(wire, "")).toBe(11);
   });
 });
