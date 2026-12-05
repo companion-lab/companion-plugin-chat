@@ -1,4 +1,4 @@
-// Port of the host's app/src/net/ask-user.ts (unchanged): the chat-owned
+// Port of the host's app/src/net/ask-user.ts with bounded wait cleanup: the chat-owned
 // clarifying-question tool. The question surfaces as a card in the chat
 // panel; the user's answer comes back as the tool result and the loop
 // continues. It never crosses the plugin wire — execMcpCall() intercepts it
@@ -88,33 +88,24 @@ export async function execAskUser(
   if (!h) return "error: ask_user is unavailable right now; decide with what you know";
   const answer = await new Promise<string>((resolve) => {
     let settled = false;
-    const done = (v: string) => {
-      if (!settled) {
-        settled = true;
-        resolve(v);
-      }
-    };
-    if (signal?.aborted) {
-      done("");
-      return;
-    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => done("");
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => done(""), HANDLER_BACKSTOP_MS);
-    const cleanup = () => {
+    const done = (value: string) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      resolve(value);
     };
-    h(req).then(
-      (v) => {
-        cleanup();
-        done(typeof v === "string" ? v : "");
-      },
-      () => {
-        cleanup();
-        done("");
-      },
-    );
+    if (signal?.aborted) { done(""); return; }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => done(""), HANDLER_BACKSTOP_MS);
+    try {
+      Promise.resolve(h(req)).then(
+        (value) => done(typeof value === "string" ? value : ""),
+        () => done(""),
+      );
+    } catch { done(""); }
   });
   const text = answer.trim();
   if (!text) {

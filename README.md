@@ -92,3 +92,62 @@ bounded limit message is returned without asserting unknown outcomes. Retry
 exhaustion returns that local limit message without another provider request.
 Transport and execution errors remain errors. No action is automatically
 replayed during response-format fallback.
+
+## Turn phases and deadlines
+
+`RouterClient` owns one active chat turn. Starting another turn or calling
+`cancel()` aborts that owner's signal and settles its callbacks even if the
+provider ignores cancellation. Late tokens, data, usage and completion from a
+retired turn are ignored. Operator cancellation calls `onAbort` without
+inventing an assistant utterance. Its optional information reports
+`backendMayContinue` when a backend tool was in flight; this does not promise
+remote rollback or cancellation of an already-dispatched backend call.
+
+The optional seventh constructor argument configures turn deadlines in
+milliseconds; the sixth remains the tool-loop budget policy. Defaults:
+
+| Deadline | Milliseconds |
+|---|---:|
+| First model progress / prefill | 180000 |
+| Stream inactivity after progress | 60000 |
+| Tool operation / discovery | 300000 |
+| Cumulative human wait | 330000 |
+| Active computation per turn | 600000 |
+
+Overrides must be positive integer milliseconds within the timer range
+(2147483647 maximum). Human wait pauses the active-computation clock and has
+its own finite cumulative bound. Protocol activity, including reasoning-only
+frames, counts as model progress. A new model request gets its own prefill
+window; continuous activity still cannot extend the active-turn safety cap.
+The ask_user backstop releases timers/listeners on answer, skip, cancellation
+or handler failure. Timeouts use `onError`; normal tool-loop action exhaustion
+retains its synthesis-only completion behavior.
+
+These policies apply to Router chat turns. Plain history completion continues
+to use the caller-provided AbortSignal. No history journal, UI ownership or
+persistent settings schema change is included here.
+
+The effective tool wait is bounded by the smaller of the remaining active-turn
+budget and the tool deadline. The 300s default accommodates ordinary permission
+and approval waits; it does not extend backend deadlines or guarantee rollback.
+
+Terminal notifications (`onAbort`, `onError`, `onDone`) run after the old turn's
+state, timers and abort listener have been retired. Synchronous callback throws
+are logged without the thrown payload and do not produce another notification;
+asynchronous work started by a callback remains the caller's responsibility.
+If aborting a predecessor synchronously starts a newer chat, the superseded
+intermediate `chat()` returns without invoking any of its handlers. Newest wins.
+
+## Response format compatibility
+
+All providers use the actual response format for chat and plain completion,
+independently of requested streaming. Explicit JSON and event-stream media types
+remain authoritative. Missing or ambiguous headers use one reader and inspect
+at most 4096 prefix bytes / 4096 reads, including fragmented BOM/whitespace and
+SSE data/event/id/retry/comment prefixes. Consumed chunks are replayed unchanged;
+there is no clone/tee or whole-body detection buffer. One incoming transport
+chunk can exceed the inspected prefix size and is retained without copying.
+Unknown, exhausted or truncated prefixes fail explicitly. Format detection and
+malformed/empty SSE never resend HTTP or replay actions after reading content.
+Existing bounded HTTP/transport compatibility retries remain in place. Readers
+and abort listeners are released on completion, cancellation or parser failure.

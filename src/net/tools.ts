@@ -16,7 +16,7 @@
 //   it before any backend call.
 
 import { tauriInvoke } from "../tauri";
-import type { McpWireTool } from "./types";
+import type { McpWireTool, TurnPhase } from "./types";
 import { ASK_USER_QUALIFIED, execAskUser } from "./ask-user";
 
 /** Mirror of the Rust `PluginToolInfo` (camelCase over IPC). */
@@ -246,17 +246,25 @@ export async function execMcpCall(
   tool: string,
   args: unknown,
   signal?: AbortSignal,
+  onPhase?: (phase: TurnPhase) => void,
 ): Promise<string> {
-  // ask_user never reaches a backend: it asks the user in the webview
-  // and their answer becomes the tool result.
-  if (tool === ASK_USER_QUALIFIED) return execAskUser(args, signal);
-  // A disabled tool vanished from the model's list, but a stale call from
-  // the same turn can still land here — reject it (the backend path is
-  // additionally guarded host-side in plugin_call).
-  if (isToolDisabled(tool)) return `error: tool ${tool} is disabled`;
-  const split = pluginQualified(tool);
-  if (!split) return `unknown tool "${tool}"`;
-  return execPluginTool(tool, split.serverId, split.tool, args, signal);
+  if (signal?.aborted) throw new DOMException("Turn aborted", "AbortError");
+  const human = tool === ASK_USER_QUALIFIED;
+  onPhase?.(human ? "human" : "tool");
+  try {
+    // ask_user never reaches a backend: it asks the user in the webview
+    // and their answer becomes the tool result.
+    if (tool === ASK_USER_QUALIFIED) return await execAskUser(args, signal);
+    // A disabled tool vanished from the model's list, but a stale call from
+    // the same turn can still land here — reject it (the backend path is
+    // additionally guarded host-side in plugin_call).
+    if (isToolDisabled(tool)) return `error: tool ${tool} is disabled`;
+    const split = pluginQualified(tool);
+    if (!split) return `unknown tool "${tool}"`;
+    return await execPluginTool(tool, split.serverId, split.tool, args, signal);
+  } finally {
+    onPhase?.("model");
+  }
 }
 
 /** Split "{pluginId}__{name}" (plugin ids never contain "__"). */

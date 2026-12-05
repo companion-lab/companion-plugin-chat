@@ -24,7 +24,12 @@ export type ProviderConfig = {
   };
 };
 
+export type TurnPhase = "model" | "tool" | "human";
+
 export type ProviderRequest = {
+  onPhase?: (phase: TurnPhase) => void;
+  /** Protocol/stream activity, distinct from visible text. */
+  onProgress?: () => void;
   messages: ChatMessage[];
   signal: AbortSignal;
   /** Memory plugin recall block for this turn's user message ("" when the

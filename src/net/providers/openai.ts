@@ -1,3 +1,4 @@
+import { selectResponseFormat, requireSseData } from "../response-format";
 import type {
   Provider,
   ProviderConfig,
@@ -36,7 +37,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsJson, assertSseReadable } from "../fetch";
+import { doFetch, canStream, responseIsEventStream } from "../fetch";
 import { openAIToolResultContent, openAIToolResultSplit, openAIMediaParts, openAIAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import {
   readSse,
@@ -58,6 +59,8 @@ export class OpenAIProvider implements Provider {
     memoryContext,
     onToken,
     onThinking,
+    onPhase,
+    onProgress,
     onData,
   }: ProviderRequest): Promise<ProviderResult> {
     // The reply shape (schema/prompt/carrier tool) comes from whichever
@@ -75,7 +78,9 @@ export class OpenAIProvider implements Provider {
     // it needs a tool.
     const budget = new ToolLoopBudget(this.cfg.toolBudget);
     let synthesisNotified = false;
+    onPhase?.("tool");
     const probeTools = await fetchMcpTools();
+    onPhase?.("model");
     const mcpArmed = shouldUseMcp(messages, probeTools);
     // ask_user is offered on every message so the model can clarify an
     // unclear instruction; MCP tools only join when the request looks
@@ -138,6 +143,7 @@ export class OpenAIProvider implements Provider {
     // compatibility retries have independent finite caps. Terminal returns.
     for (let step = 0; ; step++) {
       assertToolDispatchActive(signal);
+      onPhase?.("model");
       const lastStep = budget.terminal(callsSoFar.length);
       if (lastStep && !synthesisNotified) {
         synthesisNotified = true;
@@ -163,7 +169,7 @@ export class OpenAIProvider implements Provider {
             : {}),
       };
 
-      const res = await doFetch(`${base}/v1/chat/completions`, {
+      let res = await doFetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -197,6 +203,7 @@ export class OpenAIProvider implements Provider {
           console.warn(
             `[llm] history rejected for missing reasoning_content (HTTP 400), retrying with empty reasoning_content padded in${t ? `: ${t.slice(0, 160)}` : ""}`,
           );
+          if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
           step--;
           continue;
         }
@@ -232,13 +239,14 @@ export class OpenAIProvider implements Provider {
         throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
       }
 
-      if (wantStream && !canStream(res) && !responseIsJson(res)) {
+      if (wantStream && !canStream(res) && responseIsEventStream(res)) {
         streamDisabled = true;
         if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
         step--;
         continue;
       }
-      assertSseReadable(res, canStream(res));
+      const selected = await selectResponseFormat(res,signal,onProgress);
+      res = selected.response;
       const st = { emitted: "" };
       let content = "";
       let calls: McpNativeCall[] = [];
@@ -250,7 +258,7 @@ export class OpenAIProvider implements Provider {
       // reply fields already fired mid-stream.
       const tags = new StructuredStream(kinds);
 
-      if (canStream(res) && !responseIsJson(res)) {
+      if (selected.sse) {
         const acc = openAiDeltaState();
         let seen = 0;
         let seenReasoning = 0;
@@ -259,6 +267,7 @@ export class OpenAIProvider implements Provider {
         // and stream the raw text instead.
         let prose: boolean | null = null;
         await readSse(res, signal, (data) => {
+          onProgress?.();
           applyOpenAiDelta(acc, data);
           // Reasoning deltas carry no content, so they must be emitted
           // before the content early-return below.
@@ -288,15 +297,7 @@ export class OpenAIProvider implements Provider {
             emitDiff(extractPartialText(acc.content), st, onToken);
           }
         });
-        if (!acc.frames) {
-          // Server answered 200 with a plain JSON body instead of SSE.
-          console.warn("[llm] no SSE frames from server, retrying non-stream");
-          await res.body?.cancel().catch(() => {});
-          streamDisabled = true;
-          if (!budget.retry()) return {...budgetFallbackResult(callsSoFar,onToken,budget.reason),usage:lastUsage};
-          step--;
-          continue;
-        }
+        requireSseData(acc.frames);
         content = acc.content;
         stepReasoning = acc.reasoning;
         if (acc.usage) {
@@ -330,6 +331,7 @@ export class OpenAIProvider implements Provider {
         }
       } else {
         const raw = await res.json();
+        onProgress?.();
         if (
           raw?.usage &&
           typeof raw.usage === "object" &&
@@ -413,7 +415,7 @@ export class OpenAIProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             convo.push({
               role: "assistant",
@@ -500,7 +502,7 @@ export class OpenAIProvider implements Provider {
       for (const c of calls) {
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         // Tool messages must stay string-only on official OpenAI (and most
         // compatible servers), so media rides in a following user message.
@@ -572,10 +574,12 @@ export class OpenAIProvider implements Provider {
         throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
       }
     }
-    assertSseReadable(res, canStream(res));
-    if (canStream(res) && !responseIsJson(res)) {
+    const selected = await selectResponseFormat(res,signal);
+    res = selected.response;
+    if (selected.sse) {
       const acc = openAiDeltaState();
       await readSse(res,signal,data=>applyOpenAiDelta(acc,data));
+      requireSseData(acc.frames);
       return acc.content;
     }
     const raw = await res.json();

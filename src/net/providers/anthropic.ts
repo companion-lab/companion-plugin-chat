@@ -1,3 +1,4 @@
+import { selectResponseFormat, requireSseData } from "../response-format";
 import type {
   Provider,
   ProviderConfig,
@@ -40,7 +41,7 @@ import {
   replyToolName,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsJson, assertSseReadable, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsEventStream, throwIfHttpError } from "../fetch";
 import { anthropicToolResultBlocks, anthropicAttachmentBlocks, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse, extractPartialText } from "../sse";
 
@@ -54,6 +55,8 @@ export class AnthropicProvider implements Provider {
     memoryContext,
     onToken,
     onThinking,
+    onPhase,
+    onProgress,
   }: ProviderRequest): Promise<ProviderResult> {
     const base = this.cfg.url.replace(/\/+$/, "").replace(/\/v1$/, "");
     const headers: Record<string, string> = {
@@ -64,7 +67,9 @@ export class AnthropicProvider implements Provider {
 
     const budget = new ToolLoopBudget(this.cfg.toolBudget);
     let synthesisNotified = false;
+    onPhase?.("tool");
     const probeTools = await fetchMcpTools();
+    onPhase?.("model");
     const mcpArmed = shouldUseMcp(messages, probeTools);
     // ask_user rides along on every message so unclear instructions can be
     // clarified; the nudge gate below stays keyed to mcpArmed so casual
@@ -128,6 +133,7 @@ export class AnthropicProvider implements Provider {
     // compatibility retries have independent finite caps. Terminal returns.
     for (let step = 0; ; step++) {
       assertToolDispatchActive(signal);
+      onPhase?.("model");
       const lastStep = budget.terminal(callsSoFar.length);
       if (lastStep && !synthesisNotified) {
         synthesisNotified = true;
@@ -152,7 +158,7 @@ export class AnthropicProvider implements Provider {
         } : {}),
       };
 
-      const res = await doFetch(`${base}/v1/messages`, {
+      let res = await doFetch(`${base}/v1/messages`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -186,8 +192,7 @@ export class AnthropicProvider implements Provider {
         }
         await throwIfHttpError(res);
       }
-      const jsonBody = responseIsJson(res);
-      if (!canStream(res) && !jsonBody && !streamDisabled) {
+      if (!canStream(res) && responseIsEventStream(res) && !streamDisabled) {
         // Retry the same bounded step on the actual non-stream endpoint;
         // never force a final reply or bypass the ordinary tool parser.
         streamDisabled = true;
@@ -195,8 +200,9 @@ export class AnthropicProvider implements Provider {
         step--;
         continue;
       }
-      assertSseReadable(res, canStream(res));
-      const jsonResponse = (jsonBody || !canStream(res)) ? await res.json() : null;
+      const selected = await selectResponseFormat(res,signal,onProgress);
+      res = selected.response;
+      const jsonResponse = selected.sse ? null : await res.json();
       type Block = {
         kind: "avatar" | "mcp" | "text" | "thinking";
         id: string;
@@ -208,13 +214,16 @@ export class AnthropicProvider implements Provider {
       const st = { emitted: "" };
       let stepIn = 0;
       let stepOut = 0;
+      let parsedFrames = 0;
       const consume = (data: string) => {
+        onProgress?.();
         let chunk: any;
         try {
           chunk = JSON.parse(data);
         } catch {
           return;
         }
+        parsedFrames++;
         if (chunk?.type === "message_start") {
           const n = Number(chunk.message?.usage?.input_tokens);
           if (Number.isFinite(n)) stepIn = n;
@@ -273,6 +282,7 @@ export class AnthropicProvider implements Provider {
         }
       } else {
         await readSse(res, signal, consume);
+        requireSseData(parsedFrames);
       }
       if (stepIn || stepOut) {
         lastUsage = {
@@ -351,7 +361,7 @@ export class AnthropicProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             convo.push({
               role: "assistant",
@@ -472,7 +482,7 @@ export class AnthropicProvider implements Provider {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         results.push({
           type: "tool_result",
@@ -504,7 +514,7 @@ export class AnthropicProvider implements Provider {
       stream: false,
     };
     if (hasSystem) body.system = msgText(messages[0]);
-    const res = await doFetch(`${base}/v1/messages`, {
+    let res = await doFetch(`${base}/v1/messages`, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -514,14 +524,17 @@ export class AnthropicProvider implements Provider {
       const t = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
     }
-    assertSseReadable(res, canStream(res));
-    if (canStream(res) && !responseIsJson(res)) {
-      let text = "";
+    const selected = await selectResponseFormat(res,signal);
+    res = selected.response;
+    if (selected.sse) {
+      let text = "", frames = 0;
       await readSse(res,signal,data=>{
         const chunk = JSON.parse(data);
+        frames++;
         if (chunk.type === "content_block_start" && chunk.content_block?.type === "text") text += chunk.content_block.text || "";
         if (chunk.type === "content_block_delta" && chunk.delta?.type === "text_delta") text += chunk.delta.text || "";
       });
+      requireSseData(frames);
       return text;
     }
     const raw = await res.json();

@@ -1,4 +1,4 @@
-// Port of the host's app/src/net/sse.ts (unchanged).
+// Port of the host's app/src/net/sse.ts with CRLF framing and reader cleanup.
 
 export async function readSse(
   res: Response,
@@ -16,6 +16,7 @@ export async function readSse(
       const { done, value } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
+      buf = buf.replace(/\r\n/g, "\n");
       let idx: number;
       while ((idx = buf.indexOf("\n\n")) >= 0) {
         const event = buf.slice(0, idx);
@@ -42,6 +43,7 @@ export async function readSse(
     }
   } finally {
     signal.removeEventListener("abort", cancel);
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

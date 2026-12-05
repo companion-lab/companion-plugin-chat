@@ -1,3 +1,4 @@
+import { selectResponseFormat, requireSseData } from "../response-format";
 import type {
   Provider,
   ProviderConfig,
@@ -39,7 +40,7 @@ import {
   toGeminiSchema,
   tagKinds,
 } from "../reply";
-import { doFetch, canStream, responseIsJson, assertSseReadable, throwIfHttpError } from "../fetch";
+import { doFetch, canStream, responseIsEventStream, throwIfHttpError } from "../fetch";
 import { geminiToolResultParts, geminiAttachmentParts, convoHasMedia, stripConvoMedia, serverRejectionReason } from "../media-parts";
 import { readSse } from "../sse";
 
@@ -53,13 +54,17 @@ export class GeminiProvider implements Provider {
     memoryContext,
     onToken,
     onThinking,
+    onPhase,
+    onProgress,
   }: ProviderRequest): Promise<ProviderResult> {
     const base = this.cfg.url.replace(/\/+$/, "").replace(/\/v1(beta)?$/, "");
     const key = encodeURIComponent(this.cfg.apiKey);
 
     const budget = new ToolLoopBudget(this.cfg.toolBudget);
     let synthesisNotified = false;
+    onPhase?.("tool");
     const probeTools = await fetchMcpTools();
+    onPhase?.("model");
     const mcpArmed = shouldUseMcp(messages, probeTools);
     // ask_user rides along on every message so unclear instructions can be
     // clarified; the nudge gate below stays keyed to mcpArmed so casual
@@ -109,6 +114,7 @@ export class GeminiProvider implements Provider {
     // compatibility retries have independent finite caps. Terminal returns.
     for (let step = 0; ; step++) {
       assertToolDispatchActive(signal);
+      onPhase?.("model");
       const lastStep = budget.terminal(callsSoFar.length);
       if (lastStep && !synthesisNotified) {
         synthesisNotified = true;
@@ -142,7 +148,7 @@ export class GeminiProvider implements Provider {
       };
 
       const streamUrl = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:${streamDisabled ? "generateContent?" : "streamGenerateContent?alt=sse&"}key=${key}`;
-      const res = await doFetch(streamUrl, {
+      let res = await doFetch(streamUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -176,8 +182,7 @@ export class GeminiProvider implements Provider {
         }
         await throwIfHttpError(res);
       }
-      const jsonBody = responseIsJson(res);
-      if (!canStream(res) && !jsonBody && !streamDisabled) {
+      if (!canStream(res) && responseIsEventStream(res) && !streamDisabled) {
         // Retry the same bounded step on the actual non-stream endpoint;
         // never force a final reply or bypass the ordinary tool parser.
         streamDisabled = true;
@@ -185,8 +190,9 @@ export class GeminiProvider implements Provider {
         step--;
         continue;
       }
-      assertSseReadable(res, canStream(res));
-      const jsonResponse = (jsonBody || !canStream(res)) ? await res.json() : null;
+      const selected = await selectResponseFormat(res,signal,onProgress);
+      res = selected.response;
+      const jsonResponse = selected.sse ? null : await res.json();
       let accText = "";
       // Thought summaries stream as their own parts; keep them out of the
       // reply text (they must not reach TTS or the final reply parse).
@@ -197,13 +203,16 @@ export class GeminiProvider implements Provider {
       const st = { emitted: "" };
       let stepIn = 0;
       let stepOut = 0;
+      let parsedFrames = 0;
       const consume = (data: string) => {
+        onProgress?.();
         let chunk: any;
         try {
           chunk = JSON.parse(data);
         } catch {
           return;
         }
+        parsedFrames++;
         const um = chunk?.usageMetadata;
         if (um && typeof um === "object") {
           const p = Number(um.promptTokenCount);
@@ -239,7 +248,7 @@ export class GeminiProvider implements Provider {
         }
       };
       if (jsonResponse) consume(JSON.stringify(jsonResponse));
-      else await readSse(res, signal, consume);
+      else { await readSse(res, signal, consume); requireSseData(parsedFrames); }
       emitFinalText(accText, st, onToken, kinds);
       if (stepIn || stepOut) {
         lastUsage = {
@@ -271,7 +280,7 @@ export class GeminiProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             contents = [
               ...contents,
@@ -364,7 +373,7 @@ export class GeminiProvider implements Provider {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         contents = [
           ...contents,
@@ -398,7 +407,7 @@ export class GeminiProvider implements Provider {
       };
     }
     const url = `${base}/v1beta/models/${encodeURIComponent(this.cfg.model)}:generateContent?key=${encodeURIComponent(this.cfg.apiKey)}`;
-    const res = await doFetch(url, {
+    let res = await doFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -408,14 +417,17 @@ export class GeminiProvider implements Provider {
       const t = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${t.slice(0, 200)}`);
     }
-    assertSseReadable(res, canStream(res));
-    if (canStream(res) && !responseIsJson(res)) {
-      let text = "";
+    const selected = await selectResponseFormat(res,signal);
+    res = selected.response;
+    if (selected.sse) {
+      let text = "", frames = 0;
       await readSse(res,signal,data=>{
         const chunk = JSON.parse(data);
+        frames++;
         for (const part of chunk?.candidates?.[0]?.content?.parts ?? [])
           if (typeof part.text === "string" && !part.thought) text += part.text;
       });
+      requireSseData(frames);
       return text;
     }
     const raw = await res.json();
