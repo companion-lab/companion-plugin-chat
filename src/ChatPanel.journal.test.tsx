@@ -55,6 +55,7 @@ vi.mock("./net/tools", async (original) => ({
     },
   ],
 }));
+import { conversationEntries } from "./context";
 import { ChatPanel } from "./ChatPanel";
 import {
   initChatHistory,
@@ -555,3 +556,151 @@ it("an in-flight durable save cannot resurrect an actively deleted session", asy
   expect(m.ipc).not.toHaveBeenCalled();
   expect(getChatHistory()).toEqual([]);
 });
+
+const receiptOrderings: Array<{
+  name: string;
+  outcome: "acknowledged" | "success" | "failure" | "partial-failure";
+  nextBeforeRelease: boolean;
+  timeout?: boolean;
+}> = [
+  {
+    name: "tool deadline before receipt rejection",
+    outcome: "failure",
+    nextBeforeRelease: true,
+    timeout: true,
+  },
+  {
+    name: "acknowledged before Stop",
+    outcome: "acknowledged",
+    nextBeforeRelease: false,
+  },
+  {
+    name: "Stop before later success",
+    outcome: "success",
+    nextBeforeRelease: true,
+  },
+  {
+    name: "Stop then rejection then next goal",
+    outcome: "failure",
+    nextBeforeRelease: false,
+  },
+  {
+    name: "Stop then next goal before rejection",
+    outcome: "failure",
+    nextBeforeRelease: true,
+  },
+  {
+    name: "Stop before index rejection after transcript write",
+    outcome: "partial-failure",
+    nextBeforeRelease: true,
+  },
+];
+it.each(receiptOrderings)(
+  "$name retains only acknowledged receipts through cold reload",
+  async ({ outcome, nextBeforeRelease, timeout }) => {
+    if (timeout) vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let waiting = false,
+      transcriptWritten = false;
+    m.set.mockImplementation(async (key: string, value: any) => {
+      const receipt =
+        key.startsWith("chatSession:") && pendingReceipt(value) === true;
+      if (
+        !waiting &&
+        ((outcome === "partial-failure" &&
+          transcriptWritten &&
+          key === "chatSessions") ||
+          (outcome !== "partial-failure" && receipt))
+      ) {
+        waiting = true;
+        if (outcome !== "acknowledged") await gate;
+        if (outcome === "failure" || outcome === "partial-failure")
+          throw Error("Synthetic receipt rejection");
+      }
+      disk.set(key, structuredClone(value));
+      if (receipt) transcriptWritten = true;
+    });
+    let next = false;
+    m.fetch.mockImplementation(async () => {
+      m.calls++;
+      if (m.calls === 1) return response("openai", true);
+      if (!next) return new Promise<Response>(() => {}); // acknowledged old continuation held at HTTP
+      return response("openai");
+    });
+    await mount();
+    await send();
+    await act(async () => {
+      await vi.waitFor(() => expect(waiting).toBe(true));
+    });
+    if (outcome === "acknowledged")
+      await act(async () => {
+        await vi.waitFor(() => expect(m.calls).toBe(2));
+      });
+    if (timeout)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_001);
+      });
+    else await act(async () => m.input.onStop());
+    const confirmed = outcome === "acknowledged";
+    const terminal = () =>
+      getChatHistory().find((x) => x.completion && !x.pending)!;
+    const savedTerminal = structuredClone(terminal());
+    const sendNext = async () => {
+      next = true;
+      await act(async () => m.input.onChange("New genuine goal"));
+      await act(async () => {
+        m.input.onSend();
+      });
+      await idle();
+    };
+    if (nextBeforeRelease) await sendNext();
+    await act(async () => release());
+    await idle();
+    if (!nextBeforeRelease) await sendNext();
+    await act(async () => {
+      await flushChatHistorySave();
+    });
+    expect(savedTerminal.turnRecord?.tools[0]?.resultReceived).toBe(confirmed);
+    expect(terminal()).toEqual(savedTerminal);
+    expect(persisted().find((x: any) => x.completion && !x.pending)).toEqual(
+      savedTerminal,
+    );
+    expect(m.ipc).toHaveBeenCalledOnce();
+    expect(m.fetch).toHaveBeenCalledTimes(confirmed ? 3 : 2);
+    const wire = JSON.parse(String(m.fetch.mock.calls.slice(-1)[0]?.[1]?.body));
+    const historical = wire.messages
+      .filter((x: any) => x.role === "system")
+      .map((x: any) => x.content)
+      .join("\n");
+    expect(historical).toContain("resultReceived");
+    expect(historical).toContain(
+      JSON.stringify({ resultReceived: confirmed })
+        .slice(1, -1)
+        .replace(/"/g, '\\\"'),
+    );
+    expect(wire.messages.slice(-1)[0].content).toContain("New genuine goal");
+    expect(getChatHistory().slice(-1)[0].text).toBe("Completed synthetic read");
+    expect(
+      m.emit.mock.calls.filter((x) => x[1]?.role === "assistant"),
+    ).toHaveLength(1);
+    expect(
+      ctx.avatar.setViseme.mock.calls.every((x: any[]) => x[0] === "neutral"),
+    ).toBe(true);
+    const snapshot = structuredClone(getChatHistory());
+    vi.resetModules();
+    const cold = await import("./chat-history");
+    cold.initChatHistory(ctx);
+    await vi.waitFor(() =>
+      expect(cold.getChatHistory().length).toBe(snapshot.length),
+    );
+    expect(cold.getChatHistory()).toEqual(snapshot);
+    expect(conversationEntries(cold.getChatHistory())).toEqual(
+      conversationEntries(snapshot),
+    );
+    expect(m.ipc).toHaveBeenCalledOnce();
+    expect(m.fetch).toHaveBeenCalledTimes(confirmed ? 3 : 2);
+  },
+);

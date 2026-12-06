@@ -75,8 +75,9 @@ function historicalDialogue(m: Msg): {role:Msg["role"];text:string} {
 }
 
 /** Lifecycle context is a historical user record, never a fictional assistant
- * utterance. Explicitly associated request/Q&A entries are replaced by the
- * self-contained terminal record. Partial actual assistant output stays text. */
+ * utterance. Available associated request/Q&A entries supply bounded dialogue
+ * alongside receipt-only terminal records; trimmed facts cannot be reconstructed.
+ * Partial actual assistant output stays text. */
 export function conversationEntries(history: Msg[]): Msg[] {
   const out: Msg[] = [];
   for (const m of history) {

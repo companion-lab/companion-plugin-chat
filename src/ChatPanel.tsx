@@ -102,6 +102,7 @@ import { sanitizeTurnRecord } from "./turn-journal";
 
 type PanelTurn = {
   id: string;
+  /** Last storage-acknowledged observations; retirement never promotes an in-flight receipt. */
   record: TurnRecord;
   hasClarification?: boolean;
   sessionId: string | null;
@@ -110,9 +111,9 @@ type PanelTurn = {
   finalized: boolean;
   partial: string;
 };
-function pendingCheckpoint(history: Msg[], turn: PanelTurn): Msg[] {
+function pendingCheckpoint(history: Msg[], turn: PanelTurn, record = turn.record): Msg[] {
   const meaningful =
-    turn.hasClarification || turn.record.tools.length || !!turn.partial;
+    turn.hasClarification || record.tools.length || !!turn.partial;
   return [
     ...history.filter((m) => !(m.pending && m.turnId === turn.id)),
     {
@@ -121,7 +122,7 @@ function pendingCheckpoint(history: Msg[], turn: PanelTurn): Msg[] {
       turnId: turn.id,
       completion: "interrupted",
       pending: true,
-      ...(meaningful ? { turnRecord: structuredClone(turn.record) } : {}),
+      ...(meaningful ? { turnRecord: structuredClone(record) } : {}),
     },
   ];
 }
@@ -754,23 +755,23 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
               throw new DOMException("Turn aborted", "AbortError");
             const before = turn.record;
             const existing = before.tools.filter((t) => t.id !== event.id);
-            turn.record = sanitizeTurnRecord({
+            const proposed = sanitizeTurnRecord({
               tools: [...existing, event],
               observationsOmitted: before.observationsOmitted,
             })!;
-            commitHistory(pendingCheckpoint(historyRef.current, turn));
+            commitHistory(pendingCheckpoint(historyRef.current, turn, proposed));
             try {
               await flushChatHistorySave();
             } catch (error) {
-              // A volatile receipt must not be finalized as durable after a
-              // failed barrier. Keep the prior conservative intent state.
-              turn.record = before;
+              // Restore the acknowledged checkpoint only while this owner is
+              // active. Retirement already finalized that conservative state.
               if (ownsTurn(turn))
                 commitHistory(pendingCheckpoint(historyRef.current, turn));
               throw error;
             }
             if (!ownsTurn(turn))
               throw new DOMException("Turn aborted", "AbortError");
+            turn.record = proposed;
           },
           onToken: (t) => {
             if (!ownsTurn(turn)) return;

@@ -55,8 +55,8 @@ export type Msg = {
   /** Lifecycle metadata, never a spoken/stored assistant utterance. */
   completion?: "interrupted" | "failed";
   turnId?: string;
-  /** Original turn entries stay visible, but a self-contained terminal record
-   * supplies model context after interruption, even across trim/compaction. */
+  /** Associated ordinary transcript entries supply bounded historical dialogue
+   * alongside receipt-only terminal records. Trimmed facts cannot be recovered. */
   contextOnly?: boolean;
   /** Durable silent journal; recovered as interrupted on cold load. */
   pending?: boolean;
@@ -471,7 +471,8 @@ export function flushChatHistorySave(): Promise<void> {
  *  stripAttachmentsForPersist) + index entry (title/updatedAt/msgCount) +
  *  active pointer + legacy mirror. Only called for the active session —
  *  switching flushes before the active id changes. The three storage keys
- *  ride one queue entry, so the file never shows a torn state. */
+ *  ride one serialized queue entry, but writes are sequential, not a
+ *  multi-key transaction; rejection can leave a partially written snapshot. */
 function writeSession(id: string, msgs: Msg[]): Promise<void> {
   const ctx = ctxRef;
   if (!ctx) return Promise.resolve();
