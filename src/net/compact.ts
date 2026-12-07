@@ -1,3 +1,4 @@
+import { historyContextNote } from "./protocol";
 // Auto-compact: when the projected LLM context reaches COMPACT_THRESHOLD of
 // the configured window (context.ts), older history is summarized into a
 // single compact note (through the plain completion pass — Provider
@@ -10,6 +11,7 @@
 
 import type { ChatMessage } from "./protocol";
 import type { Msg } from "../chat-history";
+import { conversationEntries } from "../context";
 
 /** Recent messages kept verbatim (not summarized) on compaction. */
 export const COMPACT_KEEP_MSGS = 8;
@@ -58,8 +60,10 @@ export function splitForCompact(history: Msg[]): CompactSplit | null {
  *  previous compact marker becomes a user message (Anthropic rejects
  *  system roles inside messages; only the first one is lifted). */
 export function summarizeMessages(older: Msg[]): ChatMessage[] {
-  const msgs: ChatMessage[] = [{ role: "system", content: SUMMARIZE_SYSTEM }];
-  for (const m of older) {
+  const projected = conversationEntries(older);
+  const records: ChatMessage[] = projected.filter(m => m.kind === "turn-context").map(m => ({ role: "user", content: m.text, historyContext: true }));
+  const msgs: ChatMessage[] = [{ role: "system", content: SUMMARIZE_SYSTEM + historyContextNote(records) }];
+  for (const m of projected.filter(m => m.kind !== "turn-context")) {
     if (m.role === "system" && m.kind === "compact") {
       msgs.push({
         role: "user",

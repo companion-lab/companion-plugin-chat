@@ -55,6 +55,7 @@ export class GeminiProvider implements Provider {
     onToken,
     onThinking,
     onPhase,
+    onToolObservation,
     onProgress,
   }: ProviderRequest): Promise<ProviderResult> {
     const base = this.cfg.url.replace(/\/+$/, "").replace(/\/v1(beta)?$/, "");
@@ -280,7 +281,7 @@ export class GeminiProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase, onToolObservation);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             contents = [
               ...contents,
@@ -373,7 +374,7 @@ export class GeminiProvider implements Provider {
         console.log(`[mcp] step ${step + 1}: ${c.qualified}`);
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase, onToolObservation);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         contents = [
           ...contents,

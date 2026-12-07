@@ -60,6 +60,7 @@ export class OpenAIProvider implements Provider {
     onToken,
     onThinking,
     onPhase,
+    onToolObservation,
     onProgress,
     onData,
   }: ProviderRequest): Promise<ProviderResult> {
@@ -415,7 +416,7 @@ export class OpenAIProvider implements Provider {
             assertToolDispatchActive(signal);
             callsSoFar.push(fb);
             textOnlySteps = 0;
-            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase);
+            const output = await execMcpCall(fb.qualified, fb.args, signal, onPhase, onToolObservation);
             callsSoFar[callsSoFar.length - 1].resultReceived = true;
             convo.push({
               role: "assistant",
@@ -502,7 +503,7 @@ export class OpenAIProvider implements Provider {
       for (const c of calls) {
         assertToolDispatchActive(signal);
         callsSoFar.push({ qualified: c.qualified, args: c.args });
-        const output = await execMcpCall(c.qualified, c.args, signal, onPhase);
+        const output = await execMcpCall(c.qualified, c.args, signal, onPhase, onToolObservation);
         callsSoFar[callsSoFar.length - 1].resultReceived = true;
         // Tool messages must stay string-only on official OpenAI (and most
         // compatible servers), so media rides in a following user message.

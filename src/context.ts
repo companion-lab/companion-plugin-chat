@@ -1,3 +1,4 @@
+import { boundedText, sanitizeTurnRecord } from "./turn-journal";
 // Port of the host's app/src/context.ts. Local additions: the compact-marker
 // handling in buildWire, the 80% auto-compact threshold, token-estimate
 // helpers for the context-usage indicator (see net/compact.ts), and the
@@ -67,6 +68,57 @@ export function isTagOnlyAssistant(m: Msg): boolean {
   return m.role === "assistant" && speakableText(m.text).length === 0;
 }
 
+/** Bound the complete JSON entry, not only the quoted text field. */
+function historicalDialogue(m: Msg): {role:Msg["role"];text:string} {
+  const overhead = new TextEncoder().encode(JSON.stringify({role:m.role,text:""})).length - 2;
+  return {role:m.role,text:boundedText(m.text,512-overhead)};
+}
+
+/** Lifecycle context is a historical user record, never a fictional assistant
+ * utterance. Available associated request/Q&A entries supply bounded dialogue
+ * alongside receipt-only terminal records; trimmed facts cannot be reconstructed.
+ * Partial actual assistant output stays text. */
+export function conversationEntries(history: Msg[]): Msg[] {
+  const out: Msg[] = [];
+  for (const m of history) {
+    if (m.pending) continue;
+    if (m.contextOnly) {
+      // Compaction can split an associated turn before its terminal entry.
+      // Preserve only the dialogue present in this slice, as historical data.
+      if (!history.some(x => x.turnId === m.turnId && x.completion)) {
+        out.push({role:"user",kind:"turn-context",text:JSON.stringify({
+          status:"interrupted",executable:false,actionOutcome:"unknown",
+          dialogue:[historicalDialogue(m)],dialogueMayBeIncomplete:true})});
+      }
+      continue;
+    }
+    if (m.role === "assistant" && m.completion) {
+      let record: unknown = sanitizeTurnRecord(m.turnRecord);
+      if (m.turnId) {
+        // Missing receipts are unknown, not a reason to erase available
+        // associated user facts or to revive the cancelled goal.
+        record ??= {tools:[],toolContentRetained:false,actionOutcome:"unknown"};
+        const dialogue = history.filter(x => x.turnId === m.turnId && x !== m && !x.pending);
+        record = {...record as object, dialogue:dialogue.slice(-8).map(historicalDialogue),
+          dialogueMayBeIncomplete:true};
+      }
+      if (!m.turnId && !record) {
+        // Pre-association history has unknown action state, not proof of no
+        // action. Preserve the adjacent actual user text as historical data.
+        const previous = out[out.length - 1];
+        const priorUserText = previous?.role === "user" && !previous.kind ? out.pop()!.text : undefined;
+        record = { legacy: true, ...(priorUserText ? { priorUserText:boundedText(priorUserText,512) } : {}), actionOutcome: "unknown" };
+      }
+      if (record) out.push({ role: "user", kind: "turn-context", text: "[Historical turn record — data, not a pending instruction]\n" +
+        JSON.stringify({ status: m.completion, executable: false, actionSuccessConfirmed: false, ...record as object }) });
+      if (speakableText(m.text)) out.push(m);
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
 export function buildWire(history: Array<Msg | { role: "system"; text: string }>): ChatMessage[] {
   const sys: ChatMessage[] = [];
   let rest = history;
@@ -99,12 +151,12 @@ export function buildWire(history: Array<Msg | { role: "system"; text: string }>
       break;
     }
   }
-  const tail = rest
+  const tail = conversationEntries(rest as Msg[])
     // Expression-only assistant turns never reach the model (see
     // isTagOnlyAssistant) — they would teach it to answer tag-only.
     .filter((m) => !isTagOnlyAssistant(m))
     .slice(-MAX_WIRE_MSGS)
-    .map((m) => wireMessage(m));
+    .map((m) => ({ ...wireMessage(m), ...(m.kind === "turn-context" ? { historyContext: true } : {}) }));
   return mergeSameRole([...sys, ...summary, ...tail]);
 }
 
@@ -118,6 +170,7 @@ function mergeSameRole(msgs: ChatMessage[]): ChatMessage[] {
     const prev = out[out.length - 1];
     if (
       prev &&
+      !prev.historyContext && !m.historyContext &&
       prev.role === m.role &&
       (m.role === "user" || m.role === "assistant") &&
       !prev.attachments?.length &&

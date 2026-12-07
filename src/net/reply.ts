@@ -1,3 +1,4 @@
+import { historyContextNote } from "./protocol";
 // Generic structured-reply plumbing for the chat loop.
 //
 // The reply SHAPE is owned by whichever plugin contributes a ReplyContribution
@@ -149,7 +150,8 @@ export function buildMessages(
   persona?: ProviderConfig["persona"],
   memoryContext?: string,
 ): ChatMessage[] {
-  const sys = buildSystemPrompt(persona, memoryContext);
+  const sys = buildSystemPrompt(persona, memoryContext) + historyContextNote(messages);
+  messages = messages.filter(m => !m.historyContext);
   const hasSystem = messages[0]?.role === "system";
   if (hasSystem) {
     return [{ role: "system", content: sys }, ...messages.slice(1)];

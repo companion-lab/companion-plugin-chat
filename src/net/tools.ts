@@ -15,6 +15,7 @@
 //   providers append it to every turn's tool list and execMcpCall intercepts
 //   it before any backend call.
 
+import type { ToolObservation } from "../turn-journal";
 import { tauriInvoke } from "../tauri";
 import type { McpWireTool, TurnPhase } from "./types";
 import { ASK_USER_QUALIFIED, execAskUser } from "./ask-user";
@@ -242,11 +243,21 @@ export function toGeminiDeclarations(tools: McpWireTool[]): unknown[] {
   }));
 }
 
+export class JournalPersistenceError extends Error {
+  constructor(stage: "before dispatch" | "after result") {
+    super(
+      `Turn journal could not be saved ${stage}; tool execution will not be retried automatically.`,
+    );
+    this.name = "JournalPersistenceError";
+  }
+}
+let nextInvocation = 0;
 export async function execMcpCall(
   tool: string,
   args: unknown,
   signal?: AbortSignal,
   onPhase?: (phase: TurnPhase) => void,
+  onToolObservation?: (event: ToolObservation) => void | Promise<void>,
 ): Promise<string> {
   if (signal?.aborted) throw new DOMException("Turn aborted", "AbortError");
   const human = tool === ASK_USER_QUALIFIED;
@@ -261,7 +272,36 @@ export async function execMcpCall(
     if (isToolDisabled(tool)) return `error: tool ${tool} is disabled`;
     const split = pluginQualified(tool);
     if (!split) return `unknown tool "${tool}"`;
-    return await execPluginTool(tool, split.serverId, split.tool, args, signal);
+    const event: ToolObservation = {
+      id: ++nextInvocation,
+      resultReceived: false,
+    };
+    try {
+      await onToolObservation?.({ ...event });
+    } catch {
+      if (signal?.aborted) throw new DOMException("Turn aborted", "AbortError");
+      throw new JournalPersistenceError("before dispatch");
+    }
+    if (signal?.aborted) throw new DOMException("Turn aborted", "AbortError");
+    const execution = await execPluginTool(
+      tool,
+      split.serverId,
+      split.tool,
+      args,
+      signal,
+    );
+    if (signal?.aborted) throw new DOMException("Turn aborted", "AbortError");
+    if (execution.received) {
+      try {
+        await onToolObservation?.({ ...event, resultReceived: true });
+      } catch {
+        if (signal?.aborted)
+          throw new DOMException("Turn aborted", "AbortError");
+        throw new JournalPersistenceError("after result");
+      }
+    }
+    if (signal?.aborted) throw new DOMException("Turn aborted", "AbortError");
+    return execution.output;
   } finally {
     onPhase?.("model");
   }
@@ -280,7 +320,7 @@ async function execPluginTool(
   name: string,
   args: unknown,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<{output:string; received:boolean}> {
   // Frontend-registered tool (ctx.tools.register): runs in this webview.
   const frontend = frontendTools().get(qualified);
   if (frontend) {
@@ -289,11 +329,12 @@ async function execPluginTool(
       // companion_media envelope must stay parseable, not become
       // "[object Object]".
       const r = await frontend.execute(args, signal);
-      return typeof r === "string" ? r : JSON.stringify(r);
+      const result = typeof r === "string" ? r : JSON.stringify(r);
+      return {output:result, received:true};
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.warn(`[plugins] ${qualified} failed: ${msg}`);
-      return `error: ${msg}`;
+      return {output:`error: ${msg}`, received:false};
     }
   }
   // Backend convention (see PLUGINS.md): handle("tool", {"name", "args"}).
@@ -304,10 +345,11 @@ async function execPluginTool(
       payload: { name, args: args ?? {} },
     });
     console.log(`[plugins] ${qualified} -> ok`);
-    return typeof result === "string" ? result : JSON.stringify(result);
+    const serialized = typeof result === "string" ? result : JSON.stringify(result);
+    return {output:serialized, received:true};
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`[plugins] ${qualified} failed: ${msg}`);
-    return `error: ${msg}`;
+    return {output:`error: ${msg}`, received:false};
   }
 }
