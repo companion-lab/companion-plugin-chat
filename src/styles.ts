@@ -660,6 +660,18 @@ const CHAT_CSS = `/* Confirm modal + buttons for the main window. It loads no ot
   overflow-wrap: break-word;
 }
 
+.cp-turn-notice {
+  background: rgba(138, 180, 248, 0.1);
+  border: 1px solid rgba(138, 180, 248, 0.25);
+  color: var(--c-text, #fff);
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
 .cp-err {
   background: rgba(255, 125, 151, 0.1);
   border: 1px solid rgba(255, 125, 151, 0.25);
