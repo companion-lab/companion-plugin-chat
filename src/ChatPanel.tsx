@@ -32,6 +32,7 @@
 
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   useCallback,
@@ -110,7 +111,17 @@ type PanelTurn = {
   client: RouterClient;
   finalized: boolean;
   partial: string;
+  checkpointTimer?: ReturnType<typeof setTimeout>;
+  checkpointDirty?: boolean;
+  journalBarrier?: boolean;
 };
+// Live display stays frame-driven. Ordinary partial saves are bounded and
+// backpressured; semantic journal barriers are never delayed by this timer.
+const CHECKPOINT_INTERVAL_MS = 1000;
+function cancelCheckpoint(turn: PanelTurn): void {
+  if (turn.checkpointTimer !== undefined) clearTimeout(turn.checkpointTimer);
+  turn.checkpointTimer = undefined;
+}
 function pendingCheckpoint(history: Msg[], turn: PanelTurn, record = turn.record): Msg[] {
   const meaningful =
     turn.hasClarification || record.tools.length || !!turn.partial;
@@ -211,6 +222,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const clientRef = useRef<RouterClient | null>(null);
   const isSendingRef = useRef(false);
   const activeTurnRef = useRef<PanelTurn | null>(null);
+  const checkpointSavingRef = useRef(false);
   const ownsTurn = useCallback((turn: PanelTurn) =>
     activeTurnRef.current === turn && !turn.finalized && getActiveSessionId() === turn.sessionId, []);
   const [turnNotice, setTurnNotice] = useState<string | null>(null);
@@ -450,6 +462,38 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     historyRef.current = next;
   }, []);
 
+  const scheduleCheckpoint = useCallback(
+    function schedule(turn: PanelTurn) {
+      if (
+        !ownsTurn(turn) ||
+        !turn.checkpointDirty ||
+        turn.journalBarrier ||
+        checkpointSavingRef.current ||
+        turn.checkpointTimer !== undefined
+      )
+        return;
+      const timer = setTimeout(() => {
+        if (turn.checkpointTimer !== timer) return;
+        turn.checkpointTimer = undefined;
+        if (!ownsTurn(turn) || turn.journalBarrier) return;
+        turn.checkpointDirty = false;
+        checkpointSavingRef.current = true;
+        commitHistory(pendingCheckpoint(historyRef.current, turn));
+        // Flush instead of repeatedly resetting the store's trailing debounce.
+        // At most one ordinary checkpoint per panel can wait for storage.
+        void flushChatHistorySave()
+          .catch(() => ctx.log.warn("chat history save failed"))
+          .finally(() => {
+            checkpointSavingRef.current = false;
+            const owner = activeTurnRef.current;
+            if (owner) schedule(owner);
+          });
+      }, CHECKPOINT_INTERVAL_MS);
+      turn.checkpointTimer = timer;
+    },
+    [ownsTurn, commitHistory, ctx],
+  );
+
   // Resolve the pending ask_user tool call with `answer` ("" = skipped,
   // timed out or cancelled) and keep the Q&A in the transcript so it stays
   // in context for the next turn.
@@ -506,6 +550,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       info?: { backendMayContinue: boolean },
     ) => {
       if (activeTurnRef.current !== turn || turn.finalized) return;
+      cancelCheckpoint(turn);
+      turn.checkpointDirty = false;
       turn.finalized = true;
       turn.aborter.abort();
       const cancelInfo = turn.client.cancel();
@@ -738,7 +784,6 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         streamRafRef.current = 0;
         if (ownsTurn(turn)) {
           setStreaming(streamAccRef.current);
-          commitHistory(pendingCheckpoint(historyRef.current, turn));
         }
       };
       const flushThinking = () => {
@@ -753,6 +798,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           onToolObservation: async (event) => {
             if (!ownsTurn(turn))
               throw new DOMException("Turn aborted", "AbortError");
+            cancelCheckpoint(turn);
+            turn.checkpointDirty = false;
+            turn.journalBarrier = true;
             const before = turn.record;
             const existing = before.tools.filter((t) => t.id !== event.id);
             const proposed = sanitizeTurnRecord({
@@ -761,22 +809,28 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             })!;
             commitHistory(pendingCheckpoint(historyRef.current, turn, proposed));
             try {
-              await flushChatHistorySave();
-            } catch (error) {
-              // Restore the acknowledged checkpoint only while this owner is
-              // active. Retirement already finalized that conservative state.
-              if (ownsTurn(turn))
-                commitHistory(pendingCheckpoint(historyRef.current, turn));
-              throw error;
+              try {
+                await flushChatHistorySave();
+              } catch (error) {
+                // Retirement already finalized the acknowledged state.
+                if (ownsTurn(turn))
+                  commitHistory(pendingCheckpoint(historyRef.current, turn));
+                throw error;
+              }
+              if (!ownsTurn(turn))
+                throw new DOMException("Turn aborted", "AbortError");
+              turn.record = proposed;
+            } finally {
+              turn.journalBarrier = false;
+              scheduleCheckpoint(turn);
             }
-            if (!ownsTurn(turn))
-              throw new DOMException("Turn aborted", "AbortError");
-            turn.record = proposed;
           },
           onToken: (t) => {
             if (!ownsTurn(turn)) return;
             streamAccRef.current += t;
             turn.partial += t;
+            turn.checkpointDirty = true;
+            scheduleCheckpoint(turn);
             if (!streamRafRef.current) {
               streamRafRef.current = requestAnimationFrame(flushStreaming);
             }
@@ -799,6 +853,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           },
           onDone: (full, reasoning) => {
             if (!ownsTurn(turn)) return;
+            cancelCheckpoint(turn);
+            turn.checkpointDirty = false;
             turn.finalized = true;
             dismissAsk();
             if (streamRafRef.current) {
@@ -859,6 +915,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       ctx,
       ownsTurn,
       finishIncomplete,
+      scheduleCheckpoint,
       onStreamToken,
       onStreamDone,
       commitHistory,
@@ -1382,6 +1439,48 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const activeTitle =
     sessions.find((s) => s.id === activeSessionId)?.title ?? "Chat";
 
+  const [presentationVersion, setPresentationVersion] = useState(0);
+  useEffect(() => {
+    const changed = () => setPresentationVersion((v) => v + 1);
+    const off = ctx.services.onProvidersChanged?.(changed);
+    const stopSettings = tauriListen("settings-changed", changed);
+    window.addEventListener("storage", changed);
+    return () => {
+      off?.();
+      void stopSettings.then((unlisten) => unlisten()).catch(() => {});
+      window.removeEventListener("storage", changed);
+    };
+  }, [ctx]);
+  const normalizer = ctx.services.tts()?.normalizeVoiceTags;
+  const replyContribution = getReplyContribution();
+  const historicalBubbles = useMemo(
+    () =>
+      history.map((m, i) =>
+        m.pending ? null : m.role === "system" ? (
+          <div key={i} className="cp-compact-note" title={m.text}>
+            ⚡ Earlier messages compacted into a summary — they stay here but are
+            no longer sent
+          </div>
+        ) : m.completion && !m.text.trim() ? null : (
+          <MessageBubble
+            key={i}
+            role={m.role}
+            text={displayTagged(ctx, m.text)}
+            attachments={m.attachments}
+          />
+        ),
+      ),
+    [
+      history,
+      ctx,
+      normalizer,
+      replyContribution,
+      api,
+      persona,
+      presentationVersion,
+    ],
+  );
+
   return (
     <div className="cp-root" ref={rootRef}>
       <div className="cp-head">
@@ -1491,21 +1590,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         />
       )}
       <div className="cp-msgs" ref={msgsRef}>
-        {history.map((m, i) =>
-          m.pending ? null : m.role === "system" ? (
-            <div key={i} className="cp-compact-note" title={m.text}>
-              ⚡ Earlier messages compacted into a summary — they stay here but
-              are no longer sent
-            </div>
-          ) : m.completion && !m.text.trim() ? null : (
-            <MessageBubble
-              key={i}
-              role={m.role}
-              text={displayTagged(ctx, m.text)}
-              attachments={m.attachments}
-            />
-          ),
-        )}
+        {historicalBubbles}
         {sending && !streaming && !thinking && !pendingAsk && (
           <div className="cp-waiting">
             <span className="cp-live-dot" />

@@ -1,6 +1,6 @@
-// Port of the host's app/src/ui/molecules/MessageBubble.tsx (unchanged).
+// Port of the host's MessageBubble, memoized for unchanged history props.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { attachmentKind, fmtBytes } from "./net/attachments";
 
 /** What a bubble needs to render an attachment — the history shape
@@ -60,7 +60,9 @@ type Props = {
   attachments?: AttachmentView[];
 };
 
-export function MessageBubble({ role, text, streaming, attachments }: Props) {
+export const MessageBubble = memo(function MessageBubble({
+  role, text, streaming, attachments,
+}: Props) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
   useEffect(
@@ -112,4 +114,4 @@ export function MessageBubble({ role, text, streaming, attachments }: Props) {
       </div>
     </div>
   );
-}
+});
