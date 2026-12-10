@@ -84,6 +84,23 @@ import {
 } from "./context";
 import { fetchMemoryContext } from "./net/memory";
 import {
+  LiveSession,
+  liveWsUrl,
+  LIVE_OUTPUT_RATE,
+} from "./net/live/gemini-live";
+import { LiveAudioPlayer } from "./net/live/playback";
+import type { LiveFunctionResponse } from "./net/live/protocol";
+import {
+  ScreenFrameStream,
+  visionCaptureSource,
+} from "./net/live/screen-frames";
+import {
+  execMcpCall,
+  fetchMcpTools,
+  isToolDisabled,
+  toGeminiDeclarations,
+} from "./net/tools";
+import {
   readAttachments,
   attachmentTokenEstimate,
   type PendingAttachment,
@@ -93,6 +110,22 @@ import {
   getPersonaSettings,
   subscribeChatSettings,
 } from "./settings";
+
+// Echo guard / barge-in tuning. The mic is native capture without hardware
+// echo cancellation, so this is heuristic: while the Live model speaks, mic
+// chunks are treated as speaker echo and not sent back. The threshold adapts
+// to the observed echo level (with a floor); sustained louder speech counts
+// as the user interrupting, and the buffered onset is flushed to the server.
+const LIVE_BARGE_RMS_FLOOR = 0.02;
+const LIVE_ECHO_FACTOR = 1.8;
+// Chunks after playback starts used to calibrate the echo level, not to
+// interrupt (the first frames of the model's own voice are not the user).
+const LIVE_ECHO_WARMUP_CHUNKS = 3;
+// Dropped chunks kept so an interruption still carries its speech onset.
+const LIVE_PREROLL_CHUNKS = 5;
+// Treat playback as ongoing for this long after the last audio frame, so
+// gaps between scheduled buffers do not leak echo back to the server.
+const LIVE_PLAYBACK_HOLDOFF_MS = 400;
 
 // How long the question card waits for an answer before dismissing itself;
 // the tool loop then receives a "no answer" result. Must stay shorter than
@@ -145,6 +178,26 @@ type SttSettingsLike = {
   wakeWord?: string;
   sttProvider?: "local" | "cloud";
 };
+
+// Raw mic capture surface for speech-to-speech (Gemini Live). It is newer
+// than the SDK types bundled with this plugin, so probe it structurally.
+type RawCapture = {
+  start: () => Promise<void>;
+  take: () => Promise<{ samples: number[]; sample_rate: number }>;
+  stop: () => Promise<void>;
+};
+type SttWithRawCapture = { createRawCapture?: () => RawCapture | null };
+type SttLike = NonNullable<ReturnType<PluginContext["services"]["stt"]>>;
+
+function sttHasRawCapture(ctx: PluginContext): boolean {
+  return !!(ctx.services.stt() as (SttLike & SttWithRawCapture) | null)
+    ?.createRawCapture;
+}
+
+function sttRawCapture(ctx: PluginContext): RawCapture | null {
+  const stt = ctx.services.stt() as (SttLike & SttWithRawCapture) | null;
+  return stt?.createRawCapture?.() ?? null;
+}
 
 function readSttSettings(): SttSettingsLike {
   try {
@@ -357,6 +410,43 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // Engine kind is transitional: read from the voice plugin's store.
   const sttProviderRef = useRef<"local" | "cloud">(
     readSttSettings().sttProvider ?? "local",
+  );
+
+  // ─── Live conversation (Gemini Live API, speech-to-speech) ───
+  // One long-lived WebSocket session owns the mic while active; the normal
+  // turn-based STT/TTS pipeline is stopped for its duration.
+  const [liveActive, setLiveActive] = useState(false);
+  const [liveState, setLiveState] = useState<
+    "connecting" | "listening" | "speaking"
+  >("connecting");
+  const liveActiveRef = useRef(false);
+  const liveRef = useRef<LiveSession | null>(null);
+  const livePlayerRef = useRef<LiveAudioPlayer | null>(null);
+  const liveCaptureRef = useRef<RawCapture | null>(null);
+  const livePollRef = useRef<number | null>(null);
+  // Incremental transcripts of the turn in flight (input and output).
+  const liveInRef = useRef("");
+  const liveOutRef = useRef("");
+  const liveAbortRef = useRef<AbortController | null>(null);
+
+  // Screen sharing rides the Live session: frames come from the vision
+  // plugin's capability and go out as realtimeInput.video blobs.
+  const [screenOn, setScreenOn] = useState(false);
+  const screenRef = useRef<ScreenFrameStream | null>(null);
+  const screenFramesRef = useRef(0);
+
+  // Persisted Live diagnostics (the webview console is not reachable in a
+  // packaged app): "liveDebug" in plugin storage, read back from disk.
+  const liveDebugRef = useRef<string[]>([]);
+  const liveDebug = useCallback(
+    (line: string) => {
+      liveDebugRef.current.push(
+        `${new Date().toISOString().slice(11, 23)} ${line}`,
+      );
+      if (liveDebugRef.current.length > 80) liveDebugRef.current.shift();
+      void ctx.storage.set("liveDebug", liveDebugRef.current).catch(() => {});
+    },
+    [ctx],
   );
 
   // Wake word: transitional read from the voice plugin's localStorage store.
@@ -601,6 +691,480 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     },
     [commitHistory, stopStream, ctx, dismissAsk],
   );
+
+  // Stop forwarding screen frames (toggle off, Live stop, vision disabled).
+  const stopScreen = useCallback(() => {
+    screenRef.current?.stop();
+    screenRef.current = null;
+    screenFramesRef.current = 0;
+    setScreenOn(false);
+  }, []);
+
+  const screenStartingRef = useRef(false);
+
+  // Toggle screen sharing inside the running Live session. Requires the
+  // vision plugin's capture capability; the frame rate and width follow the
+  // Vision settings tab (vision.status), so there is one place to configure
+  // the stream.
+  const toggleScreen = useCallback(() => {
+    if (screenRef.current) {
+      stopScreen();
+      return;
+    }
+    if (!liveActiveRef.current || screenStartingRef.current) return;
+    screenStartingRef.current = true;
+    void (async () => {
+      try {
+        const source = visionCaptureSource(ctx);
+        const provider = source.consume();
+        if (!provider) {
+          setErr("Screen sharing needs the Vision plugin");
+          return;
+        }
+        let fps = 2;
+        let maxWidth = 1280;
+        try {
+          const status = (await provider.methods.screenConfig?.()) as
+            | { screen?: { config?: { fps?: number; max_width?: number } } }
+            | undefined;
+          const cfg = status?.screen?.config;
+          if (typeof cfg?.fps === "number" && cfg.fps > 0) {
+            fps = Math.min(10, Math.max(1, Math.round(cfg.fps)));
+          }
+          if (typeof cfg?.max_width === "number" && cfg.max_width > 0) {
+            maxWidth = cfg.max_width;
+          }
+        } catch {
+          /* defaults: the backend clamps anyway */
+        }
+        if (!liveActiveRef.current || screenRef.current) return;
+        screenFramesRef.current = 0;
+        const stream = new ScreenFrameStream(source, {
+          fps,
+          maxWidth,
+          onFrame: (data, mime) => {
+            if (!liveActiveRef.current) return;
+            liveRef.current?.sendVideo(data, mime);
+            screenFramesRef.current++;
+            if (
+              screenFramesRef.current === 1 ||
+              screenFramesRef.current % 20 === 0
+            ) {
+              liveDebug(`screen frames=${screenFramesRef.current}`);
+            }
+          },
+          onError: (msg) => {
+            setErr(msg);
+            stopScreen();
+          },
+          onDebug: (msg) => liveDebug(`screen ${msg}`),
+        });
+        screenRef.current = stream;
+        setScreenOn(true);
+        liveDebug(`screen start fps=${fps} width=${maxWidth}`);
+        void stream.start();
+      } finally {
+        screenStartingRef.current = false;
+      }
+    })();
+  }, [ctx, liveDebug, stopScreen]);
+
+  // Tear the Live session down: socket, mic capture, playback, screen
+  // sharing and the per-session abort. Idempotent; safe from onClose
+  // handlers.
+  const stopLive = useCallback(() => {
+    if (!liveActiveRef.current) return;
+    liveActiveRef.current = false;
+    setLiveActive(false);
+    stopScreen();
+    if (livePollRef.current !== null) {
+      window.clearTimeout(livePollRef.current);
+      livePollRef.current = null;
+    }
+    liveAbortRef.current?.abort();
+    liveAbortRef.current = null;
+    const cap = liveCaptureRef.current;
+    liveCaptureRef.current = null;
+    if (cap) void cap.stop().catch(() => {});
+    const session = liveRef.current;
+    liveRef.current = null;
+    session?.close();
+    livePlayerRef.current?.dispose();
+    livePlayerRef.current = null;
+    liveInRef.current = "";
+    liveOutRef.current = "";
+    setStreaming("");
+    setThinking("");
+    setLiveText("");
+    ctx.avatar.setViseme("neutral");
+  }, [ctx, stopScreen]);
+
+  // Start (or, when already running, stop) a Live speech-to-speech session.
+  // Requires the Gemini provider, a key, and the STT plugin's raw capture.
+  const startLive = useCallback(async () => {
+    // Persisted diagnostics: the webview console is not reachable in a
+    // packaged app, so the Live path records its progress in plugin
+    // storage ("liveDebug") for post-mortem inspection.
+    liveDebugRef.current = [];
+    const dbg = liveDebug;
+    dbg(`invoke provider=${api.provider} model=${api.liveModel} hasKey=${!!api.key}`);
+    if (liveActiveRef.current) {
+      dbg("already active -> stopping");
+      stopLive();
+      return;
+    }
+    if (api.provider !== "gemini") {
+      setErr("Live conversation requires the Google Gemini provider");
+      return;
+    }
+    if (!api.key) {
+      setErr("Set a Gemini API key first");
+      return;
+    }
+    const cap = sttRawCapture(ctx);
+    if (!cap) {
+      setErr("Live conversation needs the STT plugin's raw microphone capture");
+      return;
+    }
+    setErr(null);
+    // Prime WebAudio inside the click gesture: WKWebView may never start a
+    // context created later, when the first model audio arrives. Model audio
+    // bypasses TTS: the Live voice IS the speech; RMS drives the mouth.
+    const player = new LiveAudioPlayer({
+      sampleRate: LIVE_OUTPUT_RATE,
+      onDebug: dbg,
+      onLevel: (rms) => {
+        if (!liveActiveRef.current) return;
+        if (rms > 0.008) {
+          ctx.avatar.setViseme("aa", Math.min(1, rms * 6));
+          setLiveState("speaking");
+        } else {
+          ctx.avatar.setViseme("neutral");
+          setLiveState("listening");
+        }
+      },
+    });
+    player.prime();
+    livePlayerRef.current = player;
+    setTurnNotice(null);
+    disarm();
+    // Keep the wake-word effect from restarting normal listening while Live
+    // owns the mic.
+    micUserOffRef.current = true;
+    try {
+      await sttRef.current?.stop();
+    } catch {
+      /* already stopped */
+    }
+    sttRef.current = null;
+    setMicActive(false);
+    setLiveText("");
+    stopStream();
+    ctx.services.tts().stop();
+
+    liveActiveRef.current = true;
+    setLiveActive(true);
+    setLiveState("connecting");
+    liveInRef.current = "";
+    liveOutRef.current = "";
+    const abort = new AbortController();
+    liveAbortRef.current = abort;
+
+    // Memory recall for the session prompt: query with the last user text.
+    const lastUser =
+      [...historyRef.current].reverse().find((m) => m.role === "user")?.text ??
+      "";
+    const memoryContext = await fetchMemoryContext(lastUser).catch(() => "");
+    if (!liveActiveRef.current) {
+      player.dispose();
+      return;
+    }
+    const systemInstruction = buildSystemPrompt(persona, memoryContext);
+
+    let tools: unknown[] = [];
+    try {
+      const wireTools = (await fetchMcpTools()).filter(
+        (t) => !isToolDisabled(t.qualified),
+      );
+      tools = toGeminiDeclarations(wireTools);
+    } catch {
+      /* tools are optional */
+    }
+    if (!liveActiveRef.current) {
+      player.dispose();
+      return;
+    }
+
+    const commitLive = (role: "user" | "assistant", text: string) => {
+      const t = text.trim();
+      if (!t) return;
+      commitHistory([...historyRef.current, { role, text: t }]);
+      ctx.events.emit("message", { role, text: t, ts: Date.now() });
+    };
+    let audioFrames = 0;
+    let audioSamples = 0;
+    // Mic-side counters outlive the poll loop so the close handler can tell
+    // "model never answered voice" apart from a genuine server close.
+    let micChunks = 0;
+    let micSamples = 0;
+    let micPeak = 0;
+    let echoDropped = 0;
+    // Echo/barge-in state (see LIVE_BARGE_RMS_FLOOR).
+    let echoRms = 0;
+    let loudStreak = 0;
+    let playbackChunks = 0;
+    let wasPlaying = false;
+    let lastModelAudioAt = 0;
+    // Loudest mic RMS observed while the model was speaking (tuning aid).
+    let maxPlayingRms = 0;
+    const preRoll: Array<{ samples: Float32Array; rate: number }> = [];
+    // Some input devices deliver levels beyond [-1, 1]; PCM16 would hard-clip
+    // them into noise. Ride the gain down on hot chunks, recover slowly.
+    let micGain = 1;
+
+    const session = new LiveSession(
+      {
+        url: liveWsUrl(api.url, api.key),
+        model: api.liveModel,
+        voice: api.liveVoice,
+        systemInstruction,
+        tools,
+      },
+      {
+        onReady: () => {
+          dbg("setupComplete");
+          if (!liveActiveRef.current) return;
+          setLiveState("listening");
+          void (async () => {
+            try {
+              await cap.start();
+              dbg("mic started");
+            } catch (e) {
+              dbg(`mic start failed: ${e instanceof Error ? e.message : String(e)}`);
+              if (!liveActiveRef.current) return;
+              setErr(e instanceof Error ? e.message : String(e));
+              stopLive();
+              return;
+            }
+            if (!liveActiveRef.current) {
+              void cap.stop().catch(() => {});
+              return;
+            }
+            liveCaptureRef.current = cap;
+            // Poll raw mic PCM and stream it up. 50 ms cadence keeps latency
+            // low without flooding the socket with tiny frames.
+            const poll = async () => {
+              if (!liveActiveRef.current || liveCaptureRef.current !== cap) return;
+              try {
+                const chunk = await cap.take();
+                const n = chunk.samples.length;
+                let chunkPeak = 0;
+                let sumSq = 0;
+                for (let i = 0; i < n; i++) {
+                  const s = chunk.samples[i];
+                  const a = Math.abs(s);
+                  if (a > chunkPeak) chunkPeak = a;
+                  if (a > micPeak) micPeak = a;
+                  sumSq += s * s;
+                }
+                if (n) {
+                  const target = chunkPeak > 0.99 ? 0.95 / chunkPeak : 1;
+                  micGain =
+                    target < micGain
+                      ? target
+                      : micGain + (target - micGain) * 0.02;
+                  micSamples += n;
+                  micChunks++;
+                  if (micChunks === 1) {
+                    dbg(`mic chunk#1 n=${n} sr=${chunk.sample_rate} peak=${chunkPeak.toFixed(3)} gain=${micGain.toFixed(2)}`);
+                  } else if (micChunks % 20 === 0) {
+                    dbg(`mic chunks=${micChunks} samples=${micSamples} peak=${micPeak.toFixed(3)} gain=${micGain.toFixed(2)}`);
+                  }
+                }
+                if (n && liveActiveRef.current) {
+                  const rms = Math.sqrt(sumSq / n);
+                  const player = livePlayerRef.current;
+                  const playing =
+                    (player?.playing ?? false) ||
+                    Date.now() - lastModelAudioAt < LIVE_PLAYBACK_HOLDOFF_MS;
+                  const samples = new Float32Array(n);
+                  for (let i = 0; i < n; i++) samples[i] = chunk.samples[i] * micGain;
+
+                  if (!playing) {
+                    preRoll.length = 0;
+                    echoRms = 0;
+                    loudStreak = 0;
+                    playbackChunks = 0;
+                    wasPlaying = false;
+                    session.sendAudio(samples, chunk.sample_rate);
+                  } else {
+                    // A new playback burst: re-calibrate the echo baseline.
+                    if (!wasPlaying) {
+                      playbackChunks = 0;
+                      echoRms = 0;
+                      loudStreak = 0;
+                      preRoll.length = 0;
+                    }
+                    wasPlaying = true;
+                    playbackChunks++;
+                    if (rms > maxPlayingRms) maxPlayingRms = rms;
+                    const threshold = Math.max(
+                      LIVE_BARGE_RMS_FLOOR,
+                      echoRms * LIVE_ECHO_FACTOR,
+                    );
+
+                    preRoll.push({ samples, rate: chunk.sample_rate });
+                    if (preRoll.length > LIVE_PREROLL_CHUNKS) preRoll.shift();
+
+                    if (playbackChunks <= LIVE_ECHO_WARMUP_CHUNKS) {
+                      // Calibration: this is the model's own voice.
+                      echoRms = echoRms ? echoRms * 0.8 + rms * 0.2 : rms;
+                    } else if (rms > threshold) {
+                      loudStreak++;
+                    } else {
+                      loudStreak = 0;
+                      echoRms = echoRms * 0.9 + rms * 0.1;
+                    }
+
+                    if (loudStreak >= 2) {
+                      // The user is talking over the model: stop playback and
+                      // forward the buffered onset so the server can detect
+                      // the interruption too.
+                      player?.stop();
+                      dbg(`barge-in rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
+                      for (const p of preRoll) session.sendAudio(p.samples, p.rate);
+                      preRoll.length = 0;
+                      loudStreak = 0;
+                      echoRms = 0;
+                      wasPlaying = false;
+                    } else {
+                      echoDropped++;
+                      if (echoDropped === 1 || echoDropped % 50 === 0) {
+                        dbg(`echo guard dropped=${echoDropped} rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
+                      }
+                    }
+                  }
+                }
+              } catch {
+                /* transient backend hiccup: keep polling */
+              }
+              if (liveActiveRef.current && liveCaptureRef.current === cap) {
+                livePollRef.current = window.setTimeout(poll, 50);
+              }
+            };
+            void poll();
+          })();
+        },
+        onAudio: (pcm) => {
+          lastModelAudioAt = Date.now();
+          audioFrames++;
+          audioSamples += pcm.length;
+          if (audioFrames === 1 || audioFrames % 20 === 0) {
+            dbg(`audio frames=${audioFrames} samples=${audioSamples}`);
+          }
+          if (liveActiveRef.current) player.play(pcm);
+        },
+        onInputTranscript: (text) => {
+          liveInRef.current += text;
+          setLiveText(liveInRef.current);
+        },
+        onOutputTranscript: (text) => {
+          liveOutRef.current += text;
+          setStreaming(liveOutRef.current);
+        },
+        onInterrupt: () => {
+          dbg("interrupted");
+          player.stop();
+          liveOutRef.current = "";
+          setStreaming("");
+          setLiveState("listening");
+        },
+        onTurnComplete: () => {
+          dbg(`turnComplete in=${liveInRef.current.length} out=${liveOutRef.current.length} maxPlayingRms=${maxPlayingRms.toFixed(3)}`);
+          maxPlayingRms = 0;
+          const user = liveInRef.current.trim();
+          const out = liveOutRef.current.trim();
+          liveInRef.current = "";
+          liveOutRef.current = "";
+          if (user) commitLive("user", user);
+          if (out) commitLive("assistant", out);
+          setLiveText("");
+          setStreaming("");
+        },
+        onToolCall: async (calls) => {
+          dbg(`toolCall ${calls.map((c) => c.name).join(",")}`);
+          const responses: LiveFunctionResponse[] = [];
+          for (const c of calls) {
+            let result = "error";
+            try {
+              result = await execMcpCall(c.name, c.args, abort.signal);
+            } catch (e) {
+              result = `error: ${e instanceof Error ? e.message : String(e)}`;
+            }
+            responses.push({ id: c.id, name: c.name, response: { result } });
+          }
+          session.sendToolResponse(responses);
+        },
+        onReconnecting: (attempt) => {
+          dbg(`reconnecting attempt=${attempt}`);
+        },
+        onGoAway: (timeLeft) => {
+          dbg(`goAway ${timeLeft ?? ""}`);
+          setTurnNotice("Live session ended by the server — start a new one.");
+          stopLive();
+        },
+        onClose: ({ code, reason }) => {
+          dbg(`close code=${code} reason=${reason}`);
+          if (!liveActiveRef.current) return;
+          const detail = reason
+            ? ` (${code}: ${reason})`
+            : code && code !== 1000
+              ? ` (code ${code})`
+              : "";
+          // Some Live models accept the session but only process text input
+          // (gemini-4-live at time of writing): the mic streams fine and no
+          // reply audio ever arrives.
+          const heardNothing = micChunks > 20 && audioFrames === 0;
+          setTurnNotice(
+            (n) =>
+              n ??
+              (heardNothing
+                ? "The Live model accepted the session but never answered your voice. Use a native-audio model (e.g. gemini-2.5-flash-native-audio-latest)."
+                : `Live session closed${detail}.`),
+          );
+          stopLive();
+        },
+        onError: (e) => {
+          dbg(`error ${e.message}`);
+          setErr(e.message);
+          stopLive();
+        },
+      },
+    );
+    liveRef.current = session;
+    try {
+      session.connect();
+      dbg("socket connecting");
+    } catch (e) {
+      dbg(`connect failed: ${e instanceof Error ? e.message : String(e)}`);
+      setErr(e instanceof Error ? e.message : String(e));
+      stopLive();
+    }
+  }, [
+    api,
+    persona,
+    ctx,
+    disarm,
+    stopLive,
+    stopStream,
+    commitHistory,
+    liveDebug,
+  ]);
+
+  const toggleLive = useCallback(() => {
+    if (liveActiveRef.current) stopLive();
+    else void startLive();
+  }, [stopLive, startLive]);
 
   // ─── Sessions (header popover; SessionList.tsx + chat-history.ts) ───
   // Every entry point stops an in-flight turn first: its reply would belong
@@ -933,6 +1497,18 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         answerAskRef.current(text);
         return;
       }
+      // Live session: typed text goes into the open Live socket instead of
+      // starting a turn-based request. Attachments are not supported there.
+      if (liveActiveRef.current) {
+        const live = liveRef.current;
+        if (!live || !text) return;
+        livePlayerRef.current?.stop();
+        live.sendText(text);
+        setInput("");
+        commitHistory([...historyRef.current, { role: "user", text }]);
+        ctx.events.emit("message", { role: "user", text, ts: Date.now() });
+        return;
+      }
       // Sending consumes this input draft; late file reads cannot attach
       // themselves to a later queued goal in the same session.
       attachmentEpochRef.current++;
@@ -1131,6 +1707,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   }, []);
 
   const stop = useCallback(() => {
+    if (liveActiveRef.current) {
+      stopLive();
+      return;
+    }
     attachmentEpochRef.current++;
     pendingQueueRef.current.splice(0);
     const turn = activeTurnRef.current;
@@ -1144,7 +1724,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     }
     stopStream();
     ctx.services.tts().stop();
-  }, [ctx, stopStream, finishIncomplete]);
+  }, [ctx, stopStream, finishIncomplete, stopLive]);
 
   stopRef.current = stop;
 
@@ -1153,6 +1733,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
 
   const startStt = useCallback(
     async (mode: "manual" | "dormant") => {
+      // Live owns the mic while it runs; don't start a second capture.
+      if (liveActiveRef.current) return;
       await sttRef.current?.stop();
       sttRef.current = null;
       setLiveText("");
@@ -1256,6 +1838,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   }, [wakeWord, startStt, disarm, unloadSttIfIdle]);
 
   const toggleMic = useCallback(async () => {
+    if (liveActiveRef.current) {
+      stopLive();
+      return;
+    }
     disarm();
     if (micActive) {
       // A click on the active mic must stop it in every mode. With a wake
@@ -1274,12 +1860,15 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         tauriEmit("mic-active-changed", true).catch(() => {});
       }
     }
-  }, [micActive, startStt, disarm, unloadSttIfIdle]);
+  }, [micActive, startStt, disarm, unloadSttIfIdle, stopLive]);
 
   // Speech availability follows the live service registry: disabling (or
   // removing) the stt plugin unregisters its provider, so stop an active
   // session cleanly instead of leaving the mic running with its button gone.
   const sttAvailable = !!ctx.services.stt();
+  // Live needs the Gemini provider plus the STT plugin's raw capture.
+  const liveAvailable =
+    api.provider === "gemini" && sttHasRawCapture(ctx);
   useEffect(() => {
     if (sttAvailable || !micActive) return;
     micUserOffRef.current = true;
@@ -1378,6 +1967,11 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       if (!text) return;
       setInput("");
       answerAskRef.current(text);
+      return;
+    }
+    if (liveActiveRef.current) {
+      // Live takes typed text; pending attachments stay queued for later.
+      sendText(text);
       return;
     }
     setPending([]);
@@ -1660,6 +2254,19 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             </div>
           </div>
         )}
+        {liveActive && (
+          <div className="cp-live">
+            <span className="cp-live-dot" />
+            <span>
+              {liveState === "connecting"
+                ? "connecting live…"
+                : liveState === "speaking"
+                  ? "live · speaking…"
+                  : "live · listening…"}
+              {screenOn ? " · screen" : ""}
+            </span>
+          </div>
+        )}
         {liveText && (
           <div className="cp-live">
             <span className="cp-live-dot" />
@@ -1680,7 +2287,13 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         onSend={send}
         onToggleMic={toggleMic}
         micActive={micActive}
-        micAvailable={!!ctx.services.stt()}
+        micAvailable={!!ctx.services.stt() && !liveActive}
+        liveAvailable={liveAvailable}
+        liveActive={liveActive}
+        onToggleLive={toggleLive}
+        screenAvailable={liveActive}
+        screenActive={screenOn}
+        onToggleScreen={toggleScreen}
         sending={sending}
         onStop={stop}
         pending={pending}

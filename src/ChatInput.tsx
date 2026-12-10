@@ -17,6 +17,17 @@ type Props = {
   /** Speech recognition availability (an STT provider is registered). The
    *  mic button hides without it — e.g. the stt plugin is disabled. */
   micAvailable?: boolean;
+  /** Live (speech-to-speech) conversation availability: the Gemini provider
+   *  is selected and the STT plugin exposes raw mic capture. */
+  liveAvailable?: boolean;
+  /** A Live session is running; the button stops it instead of starting. */
+  liveActive?: boolean;
+  onToggleLive?: () => void;
+  /** Screen sharing is available (a Live session is running). */
+  screenAvailable?: boolean;
+  /** Screen frames are currently being sent to the Live session. */
+  screenActive?: boolean;
+  onToggleScreen?: () => void;
   sending?: boolean;
   onStop?: () => void;
   /** Files picked/pasted but not sent yet. */
@@ -31,6 +42,24 @@ const MicIcon = () => (
     <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
     <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
     <line x1="12" y1="19" x2="12" y2="22" />
+  </svg>
+);
+
+const LiveIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+    <path d="M4 10v4" />
+    <path d="M8 6v12" />
+    <path d="M12 3v18" />
+    <path d="M16 8v8" />
+    <path d="M20 11v2" />
+  </svg>
+);
+
+const ScreenIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2" y="4" width="20" height="13" rx="2" />
+    <path d="M8 21h8" />
+    <path d="M12 17v4" />
   </svg>
 );
 
@@ -67,6 +96,12 @@ export function ChatInput({
   onToggleMic,
   micActive,
   micAvailable = true,
+  liveAvailable = false,
+  liveActive = false,
+  onToggleLive,
+  screenAvailable = false,
+  screenActive = false,
+  onToggleScreen,
   sending,
   onStop,
   pending,
@@ -151,6 +186,28 @@ export function ChatInput({
               <AttachIcon />
             </button>
           </>
+        ) : null}
+        {liveAvailable ? (
+          <button
+            className={`cp-btn${liveActive ? " cp-btn-mic-on" : ""}`}
+            onClick={onToggleLive}
+            aria-label={liveActive ? "Stop live conversation" : "Start live conversation"}
+            aria-pressed={liveActive}
+            title={liveActive ? "Stop live conversation" : "Live conversation"}
+          >
+            <LiveIcon />
+          </button>
+        ) : null}
+        {screenAvailable ? (
+          <button
+            className={`cp-btn${screenActive ? " cp-btn-mic-on" : ""}`}
+            onClick={onToggleScreen}
+            aria-label={screenActive ? "Stop sharing screen" : "Share screen"}
+            aria-pressed={screenActive}
+            title={screenActive ? "Stop sharing screen" : "Share screen"}
+          >
+            <ScreenIcon />
+          </button>
         ) : null}
         {micAvailable ? (
           <button

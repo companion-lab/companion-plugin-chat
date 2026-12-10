@@ -8,7 +8,11 @@
     "storage",
     "events",
     "tools",
-    "secrets"
+    "secrets",
+    "capabilities"
+  ],
+  "optionalDependencies": [
+    "vision"
   ],
   "frontend": {
     "entry": "frontend.js"

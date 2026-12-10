@@ -39,6 +39,11 @@ export type ApiSettings = {
   /** Summarize older history into a compact note when projected context
    *  reaches COMPACT_THRESHOLD of contextWindow. */
   autoCompact: boolean;
+  /** Gemini Live model for bidirectional voice conversation (must be a
+   *  Live-capable model, separate from the turn-based chat model above). */
+  liveModel: string;
+  /** Prebuilt Live voice name (Aoede, Puck, Kore, …). */
+  liveVoice: string;
 };
 
 export type PersonaSettings = {
@@ -55,6 +60,11 @@ export const DEFAULT_API_SETTINGS: ApiSettings = {
   opacity: 1.0,
   contextWindow: 128_000,
   autoCompact: true,
+  // Must be a native-audio Live model: some Live models (e.g. gemini-4-live)
+  // accept the session but only process text input, so voice never reaches
+  // them.
+  liveModel: "gemini-4-live",
+  liveVoice: "Aoede",
 };
 
 export const DEFAULT_PERSONA_SETTINGS: PersonaSettings = {
@@ -127,6 +137,14 @@ function normalizeApi(value: unknown): ApiSettings {
       typeof v.autoCompact === "boolean"
         ? v.autoCompact
         : DEFAULT_API_SETTINGS.autoCompact,
+    liveModel:
+      typeof v.liveModel === "string" && v.liveModel.trim()
+        ? v.liveModel
+        : DEFAULT_API_SETTINGS.liveModel,
+    liveVoice:
+      typeof v.liveVoice === "string" && v.liveVoice.trim()
+        ? v.liveVoice
+        : DEFAULT_API_SETTINGS.liveVoice,
     key: typeof v.key === "string" ? v.key : "",
   };
 }
