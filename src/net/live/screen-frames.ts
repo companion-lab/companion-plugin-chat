@@ -12,6 +12,8 @@ export type VisionCaptureMethods = {
   latest?: (payload?: unknown) => Promise<unknown>;
   /** Optional: vision.status() with the screen stream config (fps/width). */
   screenConfig?: () => Promise<unknown>;
+  /** Optional: stop the backend screen stream. */
+  stopScreen?: () => Promise<unknown>;
 };
 
 export type VisionProvider = {

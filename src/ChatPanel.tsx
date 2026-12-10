@@ -692,13 +692,27 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     [commitHistory, stopStream, ctx, dismissAsk],
   );
 
-  // Stop forwarding screen frames (toggle off, Live stop, vision disabled).
+  // Whether this panel started the backend screen stream (vs. reusing one the
+  // Vision settings tab already had running).
+  const screenStartedRef = useRef(false);
+
+  // Stop forwarding screen frames (toggle off, Live stop, vision disabled)
+  // and release the backend screen stream when we started it.
   const stopScreen = useCallback(() => {
     screenRef.current?.stop();
     screenRef.current = null;
     screenFramesRef.current = 0;
+    if (screenStartedRef.current) {
+      screenStartedRef.current = false;
+      const provider = visionCaptureSource(ctx).consume();
+      const stopped = provider?.methods.stopScreen?.();
+      void stopped?.then(
+        () => liveDebug("screen stopped"),
+        (e) => liveDebug(`screen stop failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    }
     setScreenOn(false);
-  }, []);
+  }, [ctx, liveDebug]);
 
   const screenStartingRef = useRef(false);
 
@@ -723,10 +737,18 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         }
         let fps = 2;
         let maxWidth = 1280;
+        // Unknown status: assume we start the stream, so teardown stops it.
+        screenStartedRef.current = true;
         try {
           const status = (await provider.methods.screenConfig?.()) as
-            | { screen?: { config?: { fps?: number; max_width?: number } } }
+            | {
+                screen?: {
+                  streaming?: boolean;
+                  config?: { fps?: number; max_width?: number };
+                };
+              }
             | undefined;
+          screenStartedRef.current = status?.screen?.streaming !== true;
           const cfg = status?.screen?.config;
           if (typeof cfg?.fps === "number" && cfg.fps > 0) {
             fps = Math.min(10, Math.max(1, Math.round(cfg.fps)));
@@ -785,7 +807,20 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     liveAbortRef.current = null;
     const cap = liveCaptureRef.current;
     liveCaptureRef.current = null;
-    if (cap) void cap.stop().catch(() => {});
+    if (cap) {
+      void cap.stop().then(
+        () => liveDebug("mic stopped"),
+        (e) =>
+          liveDebug(
+            `mic stop failed: ${e instanceof Error ? e.message : String(e)}`,
+          ),
+      );
+    }
+    // Belt and braces: release any turn-based capture this panel still owns.
+    const stt = sttRef.current;
+    sttRef.current = null;
+    if (stt) void stt.stop().catch(() => {});
+    setMicActive(false);
     const session = liveRef.current;
     liveRef.current = null;
     session?.close();
@@ -797,7 +832,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     setThinking("");
     setLiveText("");
     ctx.avatar.setViseme("neutral");
-  }, [ctx, stopScreen]);
+  }, [ctx, stopScreen, liveDebug]);
 
   // Start (or, when already running, stop) a Live speech-to-speech session.
   // Requires the Gemini provider, a key, and the STT plugin's raw capture.
