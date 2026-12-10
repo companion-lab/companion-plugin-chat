@@ -43,7 +43,14 @@ import type { ChatMessage } from "./net/protocol";
 import type { TurnRecord } from "./chat-history";
 import type { ProviderUsage } from "./net/types";
 import { RouterClient } from "./net/ws";
-import { buildSystemPrompt, getReplyContribution } from "./net/reply";
+import {
+  buildSystemPrompt,
+  getReplyContribution,
+  replyToolName,
+  tagKinds,
+  toGeminiSchema,
+} from "./net/reply";
+import { StructuredStream } from "./net/structured";
 import {
   setAskUserHandler,
   clearAskUserHandler,
@@ -914,7 +921,21 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       player.dispose();
       return;
     }
-    const systemInstruction = buildSystemPrompt(persona, memoryContext);
+    // Avatar reply shaping: a voice session has no JSON reply schema, so the
+    // model sets emotion/motion through the avatar_response tool (handled in
+    // onToolCall), and any inline <<tag>> prose it emits is parsed out of the
+    // output transcript.
+    const reply = getReplyContribution();
+    const kinds = tagKinds(reply);
+    let tagStream = kinds.length ? new StructuredStream(kinds) : null;
+    appliedReplyRef.current = {};
+    const systemInstruction =
+      buildSystemPrompt(persona, memoryContext) +
+      (reply
+        ? `\n\nThis is a live voice conversation. On every reply, also call ${replyToolName(
+            reply,
+          )} once with the emotion and motion that match what you say. Never speak markup tags aloud.`
+        : "");
 
     let tools: unknown[] = [];
     try {
@@ -924,6 +945,17 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       tools = toGeminiDeclarations(wireTools);
     } catch {
       /* tools are optional */
+    }
+    if (reply) {
+      tools = [
+        ...tools,
+        {
+          name: replyToolName(reply),
+          description:
+            "Set your avatar's emotion and motion for the current spoken reply. Call once per reply.",
+          parameters: toGeminiSchema(reply.schema),
+        },
+      ];
     }
     if (!liveActiveRef.current) {
       player.dispose();
@@ -1104,7 +1136,13 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           setLiveText(liveInRef.current);
         },
         onOutputTranscript: (text) => {
-          liveOutRef.current += text;
+          if (tagStream) {
+            const parsed = tagStream.push(text);
+            if (Object.keys(parsed.data).length) applyReplyData(parsed.data);
+            liveOutRef.current += parsed.tokens;
+          } else {
+            liveOutRef.current += text;
+          }
           setStreaming(liveOutRef.current);
         },
         onInterrupt: () => {
@@ -1113,10 +1151,16 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           liveOutRef.current = "";
           setStreaming("");
           setLiveState("listening");
+          appliedReplyRef.current = {};
+          if (kinds.length) tagStream = new StructuredStream(kinds);
         },
         onTurnComplete: () => {
           dbg(`turnComplete in=${liveInRef.current.length} out=${liveOutRef.current.length} maxPlayingRms=${maxPlayingRms.toFixed(3)}`);
           maxPlayingRms = 0;
+          const finalTags = tagStream?.getFinal();
+          if (finalTags && Object.keys(finalTags).length) applyReplyData(finalTags);
+          appliedReplyRef.current = {};
+          if (kinds.length) tagStream = new StructuredStream(kinds);
           const user = liveInRef.current.trim();
           const out = liveOutRef.current.trim();
           liveInRef.current = "";
@@ -1130,6 +1174,17 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           dbg(`toolCall ${calls.map((c) => c.name).join(",")}`);
           const responses: LiveFunctionResponse[] = [];
           for (const c of calls) {
+            // Avatar shaping tool: apply emotion/motion, acknowledge, and
+            // never route it to the MCP executor.
+            if (reply && c.name === replyToolName(reply)) {
+              applyReplyData(c.args);
+              responses.push({
+                id: c.id,
+                name: c.name,
+                response: { result: "applied" },
+              });
+              continue;
+            }
             let result = "error";
             try {
               result = await execMcpCall(c.name, c.args, abort.signal);
@@ -1194,6 +1249,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     stopStream,
     commitHistory,
     liveDebug,
+    applyReplyData,
   ]);
 
   const toggleLive = useCallback(() => {
