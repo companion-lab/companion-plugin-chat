@@ -154,6 +154,28 @@ export function ApiSettingsSection({ ctx }: { ctx: PluginContext }) {
         />
       </FormField>
 
+      {api.provider === "gemini" && (
+        <>
+          <FormField
+            label="Live Model ID"
+            hint="Gemini Live API model for voice conversation. Use a native-audio model (e.g. gemini-2.5-flash-native-audio-latest) — some Live models only accept text input."
+          >
+            <TextInput
+              value={api.liveModel}
+              onChange={(e: ChangeEvent<HTMLInputElement>) => onChange({ ...api, liveModel: e.target.value })}
+              placeholder="gemini-2.5-flash-native-audio-latest"
+            />
+          </FormField>
+          <FormField label="Live Voice" hint="Prebuilt voice the Live model speaks with (Aoede, Puck, Kore, …)">
+            <TextInput
+              value={api.liveVoice}
+              onChange={(e: ChangeEvent<HTMLInputElement>) => onChange({ ...api, liveVoice: e.target.value })}
+              placeholder="Aoede"
+            />
+          </FormField>
+        </>
+      )}
+
       <FormField
         label="Context Window (tokens)"
         hint="Lower this for local models (e.g. 8192) — it drives the usage indicator and auto-compact"
