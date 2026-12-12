@@ -131,8 +131,10 @@ const LIVE_ECHO_WARMUP_CHUNKS = 3;
 // Dropped chunks kept so an interruption still carries its speech onset.
 const LIVE_PREROLL_CHUNKS = 5;
 // Treat playback as ongoing for this long after the last audio frame, so
-// gaps between scheduled buffers do not leak echo back to the server.
-const LIVE_PLAYBACK_HOLDOFF_MS = 400;
+// gaps between scheduled buffers and the room's reverb tail do not leak the
+// model's own voice back to the server (which would answer itself with a
+// second voice). Tuned from traces where the echo measured ~0.016 RMS.
+const LIVE_PLAYBACK_HOLDOFF_MS = 1200;
 
 // How long the question card waits for an answer before dismissing itself;
 // the tool loop then receives a "no answer" result. Must stay shorter than
