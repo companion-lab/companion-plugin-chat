@@ -48,7 +48,6 @@ import {
   getReplyContribution,
   replyToolName,
   tagKinds,
-  toGeminiSchema,
 } from "./net/reply";
 import { StructuredStream } from "./net/structured";
 import {
@@ -96,6 +95,7 @@ import {
   LIVE_OUTPUT_RATE,
 } from "./net/live/gemini-live";
 import { LiveAudioPlayer } from "./net/live/playback";
+import { openWebviewMicWithTimeout, type LiveMic } from "./net/live/mic";
 import type { LiveFunctionResponse } from "./net/live/protocol";
 import {
   ScreenFrameStream,
@@ -123,13 +123,11 @@ import {
 // chunks are treated as speaker echo and not sent back. The threshold adapts
 // to the observed echo level (with a floor); sustained louder speech counts
 // as the user interrupting, and the buffered onset is flushed to the server.
-const LIVE_BARGE_RMS_FLOOR = 0.02;
-const LIVE_ECHO_FACTOR = 1.8;
+const LIVE_BARGE_RMS_FLOOR = 0.04;
+const LIVE_ECHO_FACTOR = 1.5;
 // Chunks after playback starts used to calibrate the echo level, not to
 // interrupt (the first frames of the model's own voice are not the user).
 const LIVE_ECHO_WARMUP_CHUNKS = 3;
-// Dropped chunks kept so an interruption still carries its speech onset.
-const LIVE_PREROLL_CHUNKS = 5;
 // Treat playback as ongoing for this long after the last audio frame, so
 // gaps between scheduled buffers and the room's reverb tail do not leak the
 // model's own voice back to the server (which would answer itself with a
@@ -197,11 +195,6 @@ type RawCapture = {
 };
 type SttWithRawCapture = { createRawCapture?: () => RawCapture | null };
 type SttLike = NonNullable<ReturnType<PluginContext["services"]["stt"]>>;
-
-function sttHasRawCapture(ctx: PluginContext): boolean {
-  return !!(ctx.services.stt() as (SttLike & SttWithRawCapture) | null)
-    ?.createRawCapture;
-}
 
 function sttRawCapture(ctx: PluginContext): RawCapture | null {
   const stt = ctx.services.stt() as (SttLike & SttWithRawCapture) | null;
@@ -437,6 +430,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   const liveInRef = useRef("");
   const liveOutRef = useRef("");
   const liveAbortRef = useRef<AbortController | null>(null);
+  // Webview mic (echo-cancelled) when available, native raw capture otherwise.
+  const liveWebMicRef = useRef<LiveMic | null>(null);
 
   // Screen sharing rides the Live session: frames come from the vision
   // plugin's capability and go out as realtimeInput.video blobs.
@@ -814,6 +809,17 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     }
     liveAbortRef.current?.abort();
     liveAbortRef.current = null;
+    const webMic = liveWebMicRef.current;
+    liveWebMicRef.current = null;
+    if (webMic) {
+      void webMic.stop().then(
+        () => liveDebug("mic stopped (webview)"),
+        (e) =>
+          liveDebug(
+            `mic stop failed: ${e instanceof Error ? e.message : String(e)}`,
+          ),
+      );
+    }
     const cap = liveCaptureRef.current;
     liveCaptureRef.current = null;
     if (cap) {
@@ -865,11 +871,12 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       setErr("Set a Gemini API key first");
       return;
     }
+    // Prefer the webview mic: getUserMedia can enable the browser's echo
+    // cancellation, which is what makes a true bidirectional conversation
+    // possible (the mic stays open while the model talks). Must be started
+    // inside the click gesture; the native capture is the fallback.
+    const webMicPromise = openWebviewMicWithTimeout(4000);
     const cap = sttRawCapture(ctx);
-    if (!cap) {
-      setErr("Live conversation needs the STT plugin's raw microphone capture");
-      return;
-    }
     setErr(null);
     // Prime WebAudio inside the click gesture: WKWebView may never start a
     // context created later, when the first model audio arrives. Model audio
@@ -906,6 +913,15 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     stopStream();
     ctx.services.tts().stop();
 
+    const webMic = await webMicPromise;
+    if (!webMic && !cap) {
+      player.dispose();
+      livePlayerRef.current = null;
+      setErr("Live conversation needs microphone access");
+      return;
+    }
+    const micEchoCancelled = webMic?.echoCancelled ?? false;
+
     liveActiveRef.current = true;
     setLiveActive(true);
     setLiveState("connecting");
@@ -934,9 +950,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     const systemInstruction =
       buildSystemPrompt(persona, memoryContext) +
       (reply
-        ? `\n\nThis is a live voice conversation. On every reply, also call ${replyToolName(
-            reply,
-          )} once with the emotion and motion that match what you say. Never speak markup tags aloud.`
+        ? `\n\nThis is a live voice conversation. Speak your reply exactly once and never repeat or restate it. If you want to show an emotion or motion, mark it inline as <<emotion:name>> or <<motion:name>>; those tags are stripped from the display, so never mention or speak them aloud.`
         : "");
 
     let tools: unknown[] = [];
@@ -948,17 +962,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     } catch {
       /* tools are optional */
     }
-    if (reply) {
-      tools = [
-        ...tools,
-        {
-          name: replyToolName(reply),
-          description:
-            "Set your avatar's emotion and motion for the current spoken reply. Call once per reply.",
-          parameters: toGeminiSchema(reply.schema),
-        },
-      ];
-    }
+    // The avatar reply tool is deliberately NOT declared here: in Live the
+    // model calls it repeatedly, and every tool response splits the spoken
+    // reply into another turn (duplicated voice). Emotion/motion come from
+    // inline tags in the output transcript instead (tagStream below).
     if (!liveActiveRef.current) {
       player.dispose();
       return;
@@ -967,6 +974,13 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     const commitLive = (role: "user" | "assistant", text: string) => {
       const t = text.trim();
       if (!t) return;
+      // Safety net: the model sometimes re-generates the same turn (e.g. it
+      // heard its own tail); don't store or announce it twice.
+      const last = historyRef.current[historyRef.current.length - 1];
+      if (last && last.role === role && last.text.trim() === t) {
+        liveDebug(`duplicate ${role} turn suppressed (${t.length} chars)`);
+        return;
+      }
       commitHistory([...historyRef.current, { role, text: t }]);
       ctx.events.emit("message", { role, text: t, ts: Date.now() });
     };
@@ -978,15 +992,16 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     let micSamples = 0;
     let micPeak = 0;
     let echoDropped = 0;
-    // Echo/barge-in state (see LIVE_BARGE_RMS_FLOOR).
-    let echoRms = 0;
+    // Echo/barge-in state (see LIVE_BARGE_RMS_FLOOR). echoMax tracks the
+    // loudest observed echo with a slow decay, so a single echo spike does
+    // not leak through as "user speech".
+    let echoMax = 0;
     let loudStreak = 0;
     let playbackChunks = 0;
     let wasPlaying = false;
     let lastModelAudioAt = 0;
     // Loudest mic RMS observed while the model was speaking (tuning aid).
     let maxPlayingRms = 0;
-    const preRoll: Array<{ samples: Float32Array; rate: number }> = [];
     // Some input devices deliver levels beyond [-1, 1]; PCM16 would hard-clip
     // them into noise. Ride the gain down on hot chunks, recover slowly.
     let micGain = 1;
@@ -1005,32 +1020,54 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           if (!liveActiveRef.current) return;
           setLiveState("listening");
           void (async () => {
-            try {
-              await cap.start();
-              dbg("mic started");
-            } catch (e) {
-              dbg(`mic start failed: ${e instanceof Error ? e.message : String(e)}`);
-              if (!liveActiveRef.current) return;
-              setErr(e instanceof Error ? e.message : String(e));
-              stopLive();
-              return;
+            if (webMic) {
+              liveWebMicRef.current = webMic;
+              dbg(`mic started (webview sr=${webMic.sampleRate} aec=${webMic.echoCancelled})`);
+            } else {
+              try {
+                await cap!.start();
+                dbg("mic started (native)");
+              } catch (e) {
+                dbg(`mic start failed: ${e instanceof Error ? e.message : String(e)}`);
+                if (!liveActiveRef.current) return;
+                setErr(e instanceof Error ? e.message : String(e));
+                stopLive();
+                return;
+              }
+              if (!liveActiveRef.current) {
+                void cap!.stop().catch(() => {});
+                return;
+              }
+              liveCaptureRef.current = cap!;
             }
             if (!liveActiveRef.current) {
-              void cap.stop().catch(() => {});
+              void webMic?.stop().catch(() => {});
               return;
             }
-            liveCaptureRef.current = cap;
-            // Poll raw mic PCM and stream it up. 50 ms cadence keeps latency
-            // low without flooding the socket with tiny frames.
+            // Poll mic PCM and stream it up. 50 ms cadence keeps latency low
+            // without flooding the socket with tiny frames.
             const poll = async () => {
-              if (!liveActiveRef.current || liveCaptureRef.current !== cap) return;
+              if (!liveActiveRef.current) return;
+              if (!webMic && liveCaptureRef.current !== cap) return;
+              let input = new Float32Array(0);
+              let rate = 0;
               try {
-                const chunk = await cap.take();
-                const n = chunk.samples.length;
+                if (webMic) {
+                  input = await webMic.take();
+                  rate = webMic.sampleRate;
+                } else if (cap) {
+                  const chunk = await cap.take();
+                  input = Float32Array.from(chunk.samples);
+                  rate = chunk.sample_rate;
+                }
+              } catch {
+                /* transient backend hiccup: keep polling */
+              }
+              const n = input.length;
                 let chunkPeak = 0;
                 let sumSq = 0;
                 for (let i = 0; i < n; i++) {
-                  const s = chunk.samples[i];
+                  const s = input[i];
                   const a = Math.abs(s);
                   if (a > chunkPeak) chunkPeak = a;
                   if (a > micPeak) micPeak = a;
@@ -1045,79 +1082,82 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
                   micSamples += n;
                   micChunks++;
                   if (micChunks === 1) {
-                    dbg(`mic chunk#1 n=${n} sr=${chunk.sample_rate} peak=${chunkPeak.toFixed(3)} gain=${micGain.toFixed(2)}`);
+                    dbg(`mic chunk#1 n=${n} sr=${rate} peak=${chunkPeak.toFixed(3)} gain=${micGain.toFixed(2)} aec=${micEchoCancelled}`);
                   } else if (micChunks % 20 === 0) {
                     dbg(`mic chunks=${micChunks} samples=${micSamples} peak=${micPeak.toFixed(3)} gain=${micGain.toFixed(2)}`);
                   }
                 }
                 if (n && liveActiveRef.current) {
-                  const rms = Math.sqrt(sumSq / n);
-                  const player = livePlayerRef.current;
-                  const playing =
-                    (player?.playing ?? false) ||
-                    Date.now() - lastModelAudioAt < LIVE_PLAYBACK_HOLDOFF_MS;
-                  const samples = new Float32Array(n);
-                  for (let i = 0; i < n; i++) samples[i] = chunk.samples[i] * micGain;
+                  const scaled = new Float32Array(n);
+                  for (let i = 0; i < n; i++) scaled[i] = input[i] * micGain;
 
-                  if (!playing) {
-                    preRoll.length = 0;
-                    echoRms = 0;
-                    loudStreak = 0;
-                    playbackChunks = 0;
-                    wasPlaying = false;
-                    session.sendAudio(samples, chunk.sample_rate);
+                  if (micEchoCancelled) {
+                    // The browser cancels our own playback from the mic, so
+                    // keep streaming while the model talks: true bidirectional
+                    // conversation, with the server's VAD handling barge-in.
+                    session.sendAudio(scaled, rate);
                   } else {
-                    // A new playback burst: re-calibrate the echo baseline.
-                    if (!wasPlaying) {
+                    const rms = Math.sqrt(sumSq / n);
+                    const player = livePlayerRef.current;
+                    const playing =
+                      (player?.playing ?? false) ||
+                      Date.now() - lastModelAudioAt < LIVE_PLAYBACK_HOLDOFF_MS;
+                    if (!playing) {
+                      echoMax = 0;
+                      loudStreak = 0;
                       playbackChunks = 0;
-                      echoRms = 0;
-                      loudStreak = 0;
-                      preRoll.length = 0;
-                    }
-                    wasPlaying = true;
-                    playbackChunks++;
-                    if (rms > maxPlayingRms) maxPlayingRms = rms;
-                    const threshold = Math.max(
-                      LIVE_BARGE_RMS_FLOOR,
-                      echoRms * LIVE_ECHO_FACTOR,
-                    );
-
-                    preRoll.push({ samples, rate: chunk.sample_rate });
-                    if (preRoll.length > LIVE_PREROLL_CHUNKS) preRoll.shift();
-
-                    if (playbackChunks <= LIVE_ECHO_WARMUP_CHUNKS) {
-                      // Calibration: this is the model's own voice.
-                      echoRms = echoRms ? echoRms * 0.8 + rms * 0.2 : rms;
-                    } else if (rms > threshold) {
-                      loudStreak++;
-                    } else {
-                      loudStreak = 0;
-                      echoRms = echoRms * 0.9 + rms * 0.1;
-                    }
-
-                    if (loudStreak >= 2) {
-                      // The user is talking over the model: stop playback and
-                      // forward the buffered onset so the server can detect
-                      // the interruption too.
-                      player?.stop();
-                      dbg(`barge-in rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
-                      for (const p of preRoll) session.sendAudio(p.samples, p.rate);
-                      preRoll.length = 0;
-                      loudStreak = 0;
-                      echoRms = 0;
                       wasPlaying = false;
+                      session.sendAudio(scaled, rate);
                     } else {
-                      echoDropped++;
-                      if (echoDropped === 1 || echoDropped % 50 === 0) {
-                        dbg(`echo guard dropped=${echoDropped} rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
+                      // A new playback burst: re-calibrate the echo baseline.
+                      if (!wasPlaying) {
+                        playbackChunks = 0;
+                        echoMax = 0;
+                        loudStreak = 0;
+                      }
+                      wasPlaying = true;
+                      playbackChunks++;
+                      if (rms > maxPlayingRms) maxPlayingRms = rms;
+                      const threshold = Math.max(
+                        LIVE_BARGE_RMS_FLOOR,
+                        echoMax * LIVE_ECHO_FACTOR,
+                      );
+
+                      if (playbackChunks <= LIVE_ECHO_WARMUP_CHUNKS) {
+                        // Calibration: this is the model's own voice.
+                        echoMax = Math.max(echoMax, rms);
+                      } else if (rms > threshold) {
+                        loudStreak++;
+                      } else {
+                        loudStreak = 0;
+                        echoMax = Math.max(echoMax * 0.995, rms);
+                      }
+
+                      if (loudStreak >= 2) {
+                        // Likely the user talking over the model: stop
+                        // playback and interrupt generation. The triggering
+                        // audio is not forwarded, so a false positive
+                        // (speaker echo) can only cut the reply short, never
+                        // make the model answer itself.
+                        player?.stop();
+                        session.interrupt();
+                        liveOutRef.current = "";
+                        setStreaming("");
+                        setLiveState("listening");
+                        dbg(`barge-in rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
+                        loudStreak = 0;
+                        echoMax = 0;
+                        wasPlaying = false;
+                      } else {
+                        echoDropped++;
+                        if (echoDropped === 1 || echoDropped % 50 === 0) {
+                          dbg(`echo guard dropped=${echoDropped} rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
+                        }
                       }
                     }
                   }
                 }
-              } catch {
-                /* transient backend hiccup: keep polling */
-              }
-              if (liveActiveRef.current && liveCaptureRef.current === cap) {
+              if (liveActiveRef.current && (webMic || liveCaptureRef.current === cap)) {
                 livePollRef.current = window.setTimeout(poll, 50);
               }
             };
@@ -1959,9 +1999,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // removing) the stt plugin unregisters its provider, so stop an active
   // session cleanly instead of leaving the mic running with its button gone.
   const sttAvailable = !!ctx.services.stt();
-  // Live needs the Gemini provider plus the STT plugin's raw capture.
-  const liveAvailable =
-    api.provider === "gemini" && sttHasRawCapture(ctx);
+  // Live needs the Gemini provider (+ a key, checked at start); the mic is
+  // the webview's echo-cancelled capture when available.
+  const liveAvailable = api.provider === "gemini";
   useEffect(() => {
     if (sttAvailable || !micActive) return;
     micUserOffRef.current = true;
