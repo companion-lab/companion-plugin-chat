@@ -80,6 +80,8 @@ export class LiveSession {
   private closed = false;
   private attempts = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Tool results produced while the socket was not open. */
+  private pendingToolResponses: LiveFunctionResponse[] = [];
 
   constructor(
     private readonly opts: LiveSetupOptions,
@@ -108,6 +110,9 @@ export class LiveSession {
     ws.onclose = (ev: CloseEvent) => {
       this.readyFlag = false;
       this.ws = null;
+      // A reconnected session is a fresh server session: results for calls
+      // from the old one can never be matched, so drop them.
+      this.pendingToolResponses = [];
       console.log(`[live] socket closed: ${ev.code} ${ev.reason ?? ""}`);
       if (!this.closed && ev.code === ABNORMAL_CLOSE && this.attempts < MAX_RETRIES) {
         this.attempts++;
@@ -154,9 +159,28 @@ export class LiveSession {
     });
   }
 
+  /** Barge-in hook: the server's VAD owns interruption, so this only lets the
+   *  caller clear local playback. Exists so calling it is always safe. */
+  interrupt(): void {
+    this.cb.onInterrupt?.();
+  }
+
   sendToolResponse(responses: LiveFunctionResponse[]): void {
     if (!responses.length) return;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      // Never lose a result (the server would wait forever): keep it and
+      // flush once the session is open again.
+      this.pendingToolResponses.push(...responses);
+      return;
+    }
     this.send({ toolResponse: { functionResponses: responses } });
+  }
+
+  private flushPendingToolResponses(): void {
+    if (!this.pendingToolResponses.length) return;
+    const pending = this.pendingToolResponses.splice(0);
+    this.send({ toolResponse: { functionResponses: pending } });
   }
 
   close(): void {
@@ -212,6 +236,7 @@ export class LiveSession {
     if (msg.setupComplete) {
       this.readyFlag = true;
       this.attempts = 0;
+      this.flushPendingToolResponses();
       this.cb.onReady?.();
       return;
     }
@@ -220,11 +245,13 @@ export class LiveSession {
       return;
     }
     if (msg.toolCall?.functionCalls) {
+      // Keep calls with a missing name: the caller must still answer them,
+      // otherwise the server waits for a response that never comes.
       const calls = (msg.toolCall.functionCalls as any[])
-        .filter((c) => c && typeof c.name === "string")
+        .filter((c) => c)
         .map((c) => ({
           id: String(c.id ?? ""),
-          name: c.name as string,
+          name: typeof c.name === "string" ? c.name : "",
           args: (c.args ?? {}) as Record<string, unknown>,
         }));
       if (calls.length) await this.cb.onToolCall?.(calls);

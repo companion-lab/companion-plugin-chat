@@ -105,8 +105,11 @@ import {
   execMcpCall,
   fetchMcpTools,
   isToolDisabled,
+  liveSystemHint,
   toGeminiDeclarations,
 } from "./net/tools";
+import type { McpWireTool } from "./net/types";
+import { parseToolMedia, truncateToolOutput } from "./net/media-parts";
 import {
   readAttachments,
   attachmentTokenEstimate,
@@ -117,6 +120,29 @@ import {
   getPersonaSettings,
   subscribeChatSettings,
 } from "./settings";
+
+/** Backstop for Live tool execution: the server waits for a response, so a
+ *  hung tool must still produce one. */
+const LIVE_TOOL_TIMEOUT_MS = 120_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`tool timed out after ${ms} ms`)),
+      ms,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 // Echo guard / barge-in tuning. The mic is native capture without hardware
 // echo cancellation, so this is heuristic: while the Live model speaks, mic
@@ -947,21 +973,25 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     const kinds = tagKinds(reply);
     let tagStream = kinds.length ? new StructuredStream(kinds) : null;
     appliedReplyRef.current = {};
-    const systemInstruction =
-      buildSystemPrompt(persona, memoryContext) +
-      (reply
-        ? `\n\nThis is a live voice conversation. Speak your reply exactly once and never repeat or restate it. If you want to show an emotion or motion, mark it inline as <<emotion:name>> or <<motion:name>>; those tags are stripped from the display, so never mention or speak them aloud.`
-        : "");
-
     let tools: unknown[] = [];
+    let wireTools: McpWireTool[] = [];
     try {
-      const wireTools = (await fetchMcpTools()).filter(
+      wireTools = (await fetchMcpTools()).filter(
         (t) => !isToolDisabled(t.qualified),
       );
       tools = toGeminiDeclarations(wireTools);
     } catch {
       /* tools are optional */
     }
+    // The Live socket is long-lived and server-driven, so the multi-step
+    // instruction that the turn-based providers get from mcpSystemHint must
+    // ride in the setup message; otherwise the model answers after one tool.
+    const systemInstruction =
+      buildSystemPrompt(persona, memoryContext) +
+      (reply
+        ? `\n\nThis is a live voice conversation. Speak your reply exactly once and never repeat or restate it. If you want to show an emotion or motion, mark it inline as <<emotion:name>> or <<motion:name>>; those tags are stripped from the display, so never mention or speak them aloud.`
+        : "") +
+      liveSystemHint(wireTools);
     // The avatar reply tool is deliberately NOT declared here: in Live the
     // model calls it repeatedly, and every tool response splits the spoken
     // reply into another turn (duplicated voice). Emotion/motion come from
@@ -1213,9 +1243,21 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           setStreaming("");
         },
         onToolCall: async (calls) => {
-          dbg(`toolCall ${calls.map((c) => c.name).join(",")}`);
+          dbg(`toolCall ${calls.map((c) => c.name || "<unnamed>").join(",")}`);
           const responses: LiveFunctionResponse[] = [];
+          // The Live API is server-driven: carry the current goal and an
+          // explicit "decide the next tool" instruction in every response so
+          // the model keeps chaining instead of answering after one call.
+          const goal = liveInRef.current.trim() || lastUser;
           for (const c of calls) {
+            if (!c.name) {
+              responses.push({
+                id: c.id,
+                name: "unknown",
+                response: { error: "tool call had no name" },
+              });
+              continue;
+            }
             // Avatar shaping tool: apply emotion/motion, acknowledge, and
             // never route it to the MCP executor.
             if (reply && c.name === replyToolName(reply)) {
@@ -1229,11 +1271,24 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
             }
             let result = "error";
             try {
-              result = await execMcpCall(c.name, c.args, abort.signal);
+              result = await withTimeout(
+                execMcpCall(c.name, c.args, abort.signal),
+                LIVE_TOOL_TIMEOUT_MS,
+              );
             } catch (e) {
               result = `error: ${e instanceof Error ? e.message : String(e)}`;
             }
-            responses.push({ id: c.id, name: c.name, response: { result } });
+            // Function responses are text-only in Live: keep just the text of
+            // a companion_media envelope instead of pasting megabytes of
+            // base64 into the session.
+            const media = parseToolMedia(result);
+            const response: Record<string, unknown> = {
+              result: truncateToolOutput(media ? media.text : result, 4000),
+            };
+            if (goal) response.goal = goal;
+            response.next =
+              "If the user's task is not complete, call the next tool now. Only answer once every requested action is done.";
+            responses.push({ id: c.id, name: c.name, response });
           }
           session.sendToolResponse(responses);
         },

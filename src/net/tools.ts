@@ -177,6 +177,29 @@ function sanitizeProp(input: unknown): Record<string, unknown> {
   return out;
 }
 
+/** The multi-step instruction shared by every provider (turn-based and Live). */
+const MULTI_STEP_GUIDANCE =
+  "Work step by step: call ONE tool, read its result, then call the NEXT tool the task needs. NEVER stop after the first tool if the user's request has more steps (e.g. open page THEN fill form THEN submit). Only reply with the final text once every requested action is done. Do not describe actions in text instead of calling tools. Persona style and expressive speech tags apply to your FINAL spoken reply only — they never replace calling the tool the request needs. Do not reveal passwords or secrets in your reply text.";
+
+/** Local time line shared by every provider hint. */
+function localTimeLine(): string {
+  const now = new Date();
+  return `\nCurrent local time: ${now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}, ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} (24h). Use it to resolve relative requests ("in 10 minutes", "tonight") into concrete times.`;
+}
+
+/** Compact hint for the Gemini Live session: the Live setup already carries
+ *  every tool declaration, so this only adds the multi-step behavior and a
+ *  computer-use example when desktop-control tools are present. */
+export function liveSystemHint(tools: McpWireTool[]): string {
+  if (!tools.length) return "";
+  const desktopExample = tools.some((t) =>
+    t.qualified.startsWith("desktop-control__"),
+  )
+    ? `\nExample computer task: "open Safari and search for cats" -> focus_window to find Safari, screenshot to see it, mouse_click the address bar, type_text the query, press_key Return, then screenshot again to verify the result. After every action, observe the screen before deciding the next step.`
+    : "";
+  return `\n\nYou have tools available via native function calls. Tool use is optional for ordinary conversation that needs no action. ${MULTI_STEP_GUIDANCE}${localTimeLine()}${desktopExample}\nAfter each tool result, either call the next needed tool or reply normally with text.`;
+}
+
 export function mcpSystemHint(tools: McpWireTool[]): string {
   if (!tools.length) return "";
   // Ask-only turns (request didn't look tool-needy, so no MCP tools were
@@ -213,7 +236,7 @@ export function mcpSystemHint(tools: McpWireTool[]): string {
   // times all depend on the current moment. Stamp it into every system hint.
   const now = new Date();
   const timeLine = `\nCurrent local time: ${now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}, ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} (24h). Use it to resolve relative requests ("in 10 minutes", "tonight") into concrete times.`;
-  return `\n\nYou have MCP tools available via native function calls (tool_choice auto). Tool use is optional: for ordinary conversation that needs no action (greetings, feelings, general questions), reply directly and call no tool. Work step by step: call ONE tool, read its result, then call the NEXT tool the task needs. NEVER stop after the first tool if the user's request has more steps (e.g. open page THEN fill form THEN submit). Only reply with the final text once every requested action is done. Do not describe actions in text instead of calling tools. Persona style and expressive speech tags apply to your FINAL spoken reply only — they never replace calling the tool the request needs. Do not reveal passwords or secrets in your reply text.${timeLine}${navExample}${alarmExample}${calendarExample}${todoExample}${askExample}\nAvailable:\n${lines.join("\n")}\nAfter each tool result, either call the next needed tool or reply normally with text.`;
+  return `\n\nYou have MCP tools available via native function calls (tool_choice auto). Tool use is optional: for ordinary conversation that needs no action (greetings, feelings, general questions), reply directly and call no tool. ${MULTI_STEP_GUIDANCE}${timeLine}${navExample}${alarmExample}${calendarExample}${todoExample}${askExample}\nAvailable:\n${lines.join("\n")}\nAfter each tool result, either call the next needed tool or reply normally with text.`;
 }
 
 export function toOpenAITools(tools: McpWireTool[]): unknown[] {
