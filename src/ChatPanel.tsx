@@ -95,6 +95,7 @@ import {
   LIVE_OUTPUT_RATE,
 } from "./net/live/gemini-live";
 import { LiveAudioPlayer } from "./net/live/playback";
+import { EchoGate } from "./net/live/echo-gate";
 import { openWebviewMicWithTimeout, type LiveMic } from "./net/live/mic";
 import type { LiveFunctionResponse } from "./net/live/protocol";
 import {
@@ -144,16 +145,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-// Echo guard / barge-in tuning. The mic is native capture without hardware
-// echo cancellation, so this is heuristic: while the Live model speaks, mic
-// chunks are treated as speaker echo and not sent back. The threshold adapts
-// to the observed echo level (with a floor); sustained louder speech counts
-// as the user interrupting, and the buffered onset is flushed to the server.
-const LIVE_BARGE_RMS_FLOOR = 0.04;
-const LIVE_ECHO_FACTOR = 1.5;
-// Chunks after playback starts used to calibrate the echo level, not to
-// interrupt (the first frames of the model's own voice are not the user).
-const LIVE_ECHO_WARMUP_CHUNKS = 3;
+// Echo guard / barge-in tuning lives in net/live/echo-gate.ts: while the Live
+// model speaks, mic chunks are treated as speaker echo and not sent back; the
+// threshold adapts to the observed echo level and sustained louder speech
+// counts as the user interrupting.
+//
 // Treat playback as ongoing for this long after the last audio frame, so
 // gaps between scheduled buffers and the room's reverb tail do not leak the
 // model's own voice back to the server (which would answer itself with a
@@ -1022,13 +1018,12 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     let micSamples = 0;
     let micPeak = 0;
     let echoDropped = 0;
-    // Echo/barge-in state (see LIVE_BARGE_RMS_FLOOR). echoMax tracks the
-    // loudest observed echo with a slow decay, so a single echo spike does
-    // not leak through as "user speech".
-    let echoMax = 0;
-    let loudStreak = 0;
-    let playbackChunks = 0;
-    let wasPlaying = false;
+    // Echo/barge-in state: the gate classifies each mic chunk as speaker
+    // echo (drop) or user speech (send / barge-in). modelAudioMuted keeps the
+    // rest of an interrupted turn from resuming playback locally while the
+    // server catches up with the barge-in.
+    const echoGate = new EchoGate();
+    let modelAudioMuted = false;
     let lastModelAudioAt = 0;
     // Loudest mic RMS observed while the model was speaking (tuning aid).
     let maxPlayingRms = 0;
@@ -1121,68 +1116,37 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
                   const scaled = new Float32Array(n);
                   for (let i = 0; i < n; i++) scaled[i] = input[i] * micGain;
 
-                  if (micEchoCancelled) {
-                    // The browser cancels our own playback from the mic, so
-                    // keep streaming while the model talks: true bidirectional
-                    // conversation, with the server's VAD handling barge-in.
+                  const player = livePlayerRef.current;
+                  const playing =
+                    !modelAudioMuted &&
+                    ((player?.playing ?? false) ||
+                      Date.now() - lastModelAudioAt < LIVE_PLAYBACK_HOLDOFF_MS);
+                  if (!playing) {
+                    echoGate.endBurst();
                     session.sendAudio(scaled, rate);
                   } else {
                     const rms = Math.sqrt(sumSq / n);
-                    const player = livePlayerRef.current;
-                    const playing =
-                      (player?.playing ?? false) ||
-                      Date.now() - lastModelAudioAt < LIVE_PLAYBACK_HOLDOFF_MS;
-                    if (!playing) {
-                      echoMax = 0;
-                      loudStreak = 0;
-                      playbackChunks = 0;
-                      wasPlaying = false;
+                    if (rms > maxPlayingRms) maxPlayingRms = rms;
+                    echoGate.startBurst();
+                    const decision = echoGate.push({ rms, aec: micEchoCancelled });
+                    if (decision === "barge-in") {
+                      // The user is talking over the model: stop playback,
+                      // mute the rest of this turn locally, and forward the
+                      // onset. The server's VAD only interrupts when it
+                      // actually hears the user; without audio it keeps
+                      // generating, and the speakers feed that straight back
+                      // into the mic.
+                      player?.stop();
+                      modelAudioMuted = true;
+                      liveOutRef.current = "";
+                      setStreaming("");
+                      setLiveState("listening");
+                      dbg(`barge-in rms=${rms.toFixed(3)}`);
                       session.sendAudio(scaled, rate);
                     } else {
-                      // A new playback burst: re-calibrate the echo baseline.
-                      if (!wasPlaying) {
-                        playbackChunks = 0;
-                        echoMax = 0;
-                        loudStreak = 0;
-                      }
-                      wasPlaying = true;
-                      playbackChunks++;
-                      if (rms > maxPlayingRms) maxPlayingRms = rms;
-                      const threshold = Math.max(
-                        LIVE_BARGE_RMS_FLOOR,
-                        echoMax * LIVE_ECHO_FACTOR,
-                      );
-
-                      if (playbackChunks <= LIVE_ECHO_WARMUP_CHUNKS) {
-                        // Calibration: this is the model's own voice.
-                        echoMax = Math.max(echoMax, rms);
-                      } else if (rms > threshold) {
-                        loudStreak++;
-                      } else {
-                        loudStreak = 0;
-                        echoMax = Math.max(echoMax * 0.995, rms);
-                      }
-
-                      if (loudStreak >= 2) {
-                        // Likely the user talking over the model: stop
-                        // playback and interrupt generation. The triggering
-                        // audio is not forwarded, so a false positive
-                        // (speaker echo) can only cut the reply short, never
-                        // make the model answer itself.
-                        player?.stop();
-                        session.interrupt();
-                        liveOutRef.current = "";
-                        setStreaming("");
-                        setLiveState("listening");
-                        dbg(`barge-in rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
-                        loudStreak = 0;
-                        echoMax = 0;
-                        wasPlaying = false;
-                      } else {
-                        echoDropped++;
-                        if (echoDropped === 1 || echoDropped % 50 === 0) {
-                          dbg(`echo guard dropped=${echoDropped} rms=${rms.toFixed(3)} threshold=${threshold.toFixed(3)}`);
-                        }
+                      echoDropped++;
+                      if (echoDropped === 1 || echoDropped % 50 === 0) {
+                        dbg(`echo guard dropped=${echoDropped} rms=${rms.toFixed(3)}`);
                       }
                     }
                   }
@@ -1201,7 +1165,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           if (audioFrames === 1 || audioFrames % 20 === 0) {
             dbg(`audio frames=${audioFrames} samples=${audioSamples}`);
           }
-          if (liveActiveRef.current) player.play(pcm);
+          if (liveActiveRef.current && !modelAudioMuted) player.play(pcm);
         },
         onInputTranscript: (text) => {
           liveInRef.current += text;
@@ -1219,6 +1183,8 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         },
         onInterrupt: () => {
           dbg("interrupted");
+          // The server confirmed the barge-in: resume normal gating.
+          modelAudioMuted = false;
           player.stop();
           liveOutRef.current = "";
           setStreaming("");
@@ -1227,6 +1193,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           if (kinds.length) tagStream = new StructuredStream(kinds);
         },
         onTurnComplete: () => {
+          modelAudioMuted = false;
           dbg(`turnComplete in=${liveInRef.current.length} out=${liveOutRef.current.length} maxPlayingRms=${maxPlayingRms.toFixed(3)}`);
           maxPlayingRms = 0;
           const finalTags = tagStream?.getFinal();

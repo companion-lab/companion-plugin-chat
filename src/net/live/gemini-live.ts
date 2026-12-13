@@ -159,12 +159,6 @@ export class LiveSession {
     });
   }
 
-  /** Barge-in hook: the server's VAD owns interruption, so this only lets the
-   *  caller clear local playback. Exists so calling it is always safe. */
-  interrupt(): void {
-    this.cb.onInterrupt?.();
-  }
-
   sendToolResponse(responses: LiveFunctionResponse[]): void {
     if (!responses.length) return;
     const ws = this.ws;

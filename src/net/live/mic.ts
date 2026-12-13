@@ -3,9 +3,10 @@
 // The native STT capture (cpal) has no echo cancellation, so the model's own
 // voice comes back through the speakers and can make it answer itself. The
 // webview's getUserMedia can enable the browser's echo canceller, which uses
-// this page's audio output (our Live playback) as the reference. That is what
-// makes a true bidirectional conversation possible: stream the mic the whole
-// time and let the server's VAD interrupt.
+// this page's audio output (our Live playback) as the reference. Even then the
+// echo gate (echo-gate.ts) decides what is forwarded -- a webview may report
+// cancellation as active without actually cancelling -- but a real canceller
+// leaves a low enough residual that quieter speech counts as a barge-in.
 //
 // Falls back to null when the webview has no mediaDevices / no mic, and the
 // caller keeps using the native capture (with its echo guard).
