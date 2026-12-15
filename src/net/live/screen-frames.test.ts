@@ -116,7 +116,7 @@ describe("ScreenFrameStream", () => {
     const stream = new ScreenFrameStream(source, { fps: 5, onFrame: () => {} });
 
     await stream.start();
-    expect(screen).toHaveBeenCalledWith({ max_width: 1280, fps: 5 });
+    expect(screen).toHaveBeenCalledWith({ max_width: 1280, fps: 5, points: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(latest).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(199);

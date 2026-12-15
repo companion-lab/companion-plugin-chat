@@ -8,6 +8,7 @@ const m = vi.hoisted(() => ({
   call: null as any,
   renders: [] as Array<{ text: string; streaming?: boolean }>,
   settings: null as any,
+  liveApi: { url: "", key: "", model: "gemini-4-live", voice: "Aoede" },
   reply: null as any,
   providerChanged: null as any,
   normalize: vi.fn((text: string) => text.replace("[tag]", "formatted")),
@@ -25,6 +26,7 @@ vi.mock("./ChatInput", () => ({
 vi.mock("./net/memory", () => ({ fetchMemoryContext: async () => "" }));
 vi.mock("./settings", () => ({
   getApiSettings: () => m.settings,
+  getLiveApiSettings: () => m.liveApi,
   getPersonaSettings: () => persona,
   subscribeChatSettings: () => () => {},
 }));

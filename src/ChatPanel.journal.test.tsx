@@ -20,6 +20,7 @@ const m = vi.hoisted(() => ({
   calls: 0,
   provider: "openai" as string,
   api: null as any,
+  liveApi: { url: "", key: "", model: "gemini-4-live", voice: "Aoede" },
   persona: { companionName: "", userName: "", promptAppend: "" },
   frontend: vi.fn(),
 }));
@@ -36,6 +37,7 @@ vi.mock("./net/fetch", async (original) => ({
 vi.mock("./net/memory", () => ({ fetchMemoryContext: async () => "" }));
 vi.mock("./settings", () => ({
   getApiSettings: () => m.api,
+  getLiveApiSettings: () => m.liveApi,
   getPersonaSettings: () => m.persona,
   subscribeChatSettings: () => () => {},
 }));

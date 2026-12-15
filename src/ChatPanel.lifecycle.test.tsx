@@ -12,6 +12,7 @@ const m = vi.hoisted(() => ({
   streams: [] as any[],
   viseme: vi.fn(),
   api: null as any,
+  liveApi: { url: "", key: "", model: "gemini-4-live", voice: "Aoede" },
   persona: { companionName: "", userName: "", promptAppend: "" },
   push: vi.fn(),
   flush: vi.fn(),
@@ -34,6 +35,7 @@ vi.mock("./net/attachments", async (original) => ({
 vi.mock("./net/memory", () => ({ fetchMemoryContext: m.recall }));
 vi.mock("./settings", () => ({
   getApiSettings: () => m.api,
+  getLiveApiSettings: () => m.liveApi,
   getPersonaSettings: () => m.persona,
   subscribeChatSettings: () => () => {},
 }));

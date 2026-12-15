@@ -117,6 +117,9 @@ export class ScreenFrameStream {
       await provider.methods.screen({
         max_width: this.opts.maxWidth ?? 1280,
         fps: this.opts.fps ?? 1,
+        // Frames in display points: coordinates the model reads off the
+        // video map 1:1 to the mouse tools' screen points.
+        points: true,
       });
       this.opts.onDebug?.("screen stream started");
     } catch (e) {
@@ -163,6 +166,7 @@ export class ScreenFrameStream {
         : await provider.methods.screen({
             max_width: this.opts.maxWidth ?? 1280,
             fps: this.opts.fps ?? 1,
+            points: true,
           });
       this.pollErrors = 0;
       const frame = parseScreenFrame(raw);

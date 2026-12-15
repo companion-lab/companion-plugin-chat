@@ -9,14 +9,20 @@
 //   localStorage keys are NOT deleted — they stay as legacy during the
 //   transition, and saves keep mirroring into them so the transition-period
 //   host App keeps working.
-// - The API key lives in the OS keychain via ctx.secrets name "api"
+// - The Live voice API is configured SEPARATELY from the chat backend:
+//   ctx.storage "liveApi" holds its URL/model/voice and the keychain secret
+//   "live-api" (account "chat:live-api") holds its key. One-time migration
+//   seeds it from the old shared "api" settings (URL + key only when the old
+//   provider was Gemini, since Live is Gemini-only; model/voice always).
+// - The chat API key lives in the OS keychain via ctx.secrets name "api"
 //   (account "chat:api"). One-time migration reads the host's legacy GLOBAL
 //   "api-key" account (secret_get with no name) through the vendored tauri
 //   invoke escape hatch. Saves additionally mirror the key into that legacy
 //   global account so the transition-period host App (which loads its key
 //   from there) keeps working; failures are logged, never thrown.
 // - Cross-window sync: saves emit the plugin-namespaced events
-//   "api-settings-changed" / "persona-settings-changed" with full payloads
+//   "api-settings-changed" / "live-api-settings-changed" /
+//   "persona-settings-changed" with full payloads
 //   (the key rides in-band, like the host's settings-changed api.key, so the
 //   main window never re-reads the keychain at runtime). The chat panel and
 //   both settings sections subscribe via useSyncExternalStore.
@@ -39,11 +45,18 @@ export type ApiSettings = {
   /** Summarize older history into a compact note when projected context
    *  reaches COMPACT_THRESHOLD of contextWindow. */
   autoCompact: boolean;
-  /** Gemini Live model for bidirectional voice conversation (must be a
-   *  Live-capable model, separate from the turn-based chat model above). */
-  liveModel: string;
+};
+
+/** Gemini Live voice API config, stored independently from the chat backend
+ *  above (own ctx.storage entry and keychain secret). */
+export type LiveApiSettings = {
+  /** Gemini base URL (the Live WebSocket path is appended to its host). */
+  url: string;
+  key: string;
+  /** Live-capable model for bidirectional voice conversation. */
+  model: string;
   /** Prebuilt Live voice name (Aoede, Puck, Kore, …). */
-  liveVoice: string;
+  voice: string;
 };
 
 export type PersonaSettings = {
@@ -60,11 +73,16 @@ export const DEFAULT_API_SETTINGS: ApiSettings = {
   opacity: 1.0,
   contextWindow: 128_000,
   autoCompact: true,
+};
+
+export const DEFAULT_LIVE_API_SETTINGS: LiveApiSettings = {
+  url: "https://generativelanguage.googleapis.com",
+  key: "",
   // Must be a native-audio Live model: some Live models (e.g. gemini-4-live)
   // accept the session but only process text input, so voice never reaches
   // them.
-  liveModel: "gemini-4-live",
-  liveVoice: "Aoede",
+  model: "gemini-4-live",
+  voice: "Aoede",
 };
 
 export const DEFAULT_PERSONA_SETTINGS: PersonaSettings = {
@@ -79,10 +97,12 @@ const LEGACY_PERSONA_KEY = "companion:persona";
 
 // ctx.storage keys.
 const API_STORE_KEY = "api";
+const LIVE_API_STORE_KEY = "liveApi";
 const PERSONA_STORE_KEY = "persona";
 
-// ctx.secrets name (account becomes "chat:api").
+// ctx.secrets names (accounts become "chat:api" / "chat:live-api").
 export const API_KEY_NAME = "api";
+export const LIVE_API_KEY_NAME = "live-api";
 
 // ─── Store: snapshots + subscribe/emit + cross-window sync ───
 
@@ -102,6 +122,28 @@ let apiSnapshot: ApiSettings = (() => {
     /* ignore */
   }
   return { ...DEFAULT_API_SETTINGS };
+})();
+let liveApiSnapshot: LiveApiSettings = (() => {
+  try {
+    const raw = localStorage.getItem(LEGACY_SETTINGS_KEY);
+    if (raw) {
+      const legacy = JSON.parse(raw) as Record<string, unknown>;
+      if (legacy && typeof legacy === "object") {
+        const seed = legacyLiveFields(legacy);
+        return normalizeLiveApi({
+          url:
+            seed.provider === "gemini"
+              ? seed.url
+              : DEFAULT_LIVE_API_SETTINGS.url,
+          model: seed.liveModel,
+          voice: seed.liveVoice,
+        });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { ...DEFAULT_LIVE_API_SETTINGS };
 })();
 let personaSnapshot: PersonaSettings = { ...DEFAULT_PERSONA_SETTINGS };
 let loaded = false;
@@ -137,15 +179,42 @@ function normalizeApi(value: unknown): ApiSettings {
       typeof v.autoCompact === "boolean"
         ? v.autoCompact
         : DEFAULT_API_SETTINGS.autoCompact,
-    liveModel:
-      typeof v.liveModel === "string" && v.liveModel.trim()
-        ? v.liveModel
-        : DEFAULT_API_SETTINGS.liveModel,
-    liveVoice:
-      typeof v.liveVoice === "string" && v.liveVoice.trim()
-        ? v.liveVoice
-        : DEFAULT_API_SETTINGS.liveVoice,
     key: typeof v.key === "string" ? v.key : "",
+  };
+}
+
+export function normalizeLiveApi(value: unknown): LiveApiSettings {
+  const v = (value ?? {}) as Partial<LiveApiSettings>;
+  return {
+    // Empty is valid: liveWsUrl falls back to the Gemini host.
+    url: typeof v.url === "string" ? v.url : DEFAULT_LIVE_API_SETTINGS.url,
+    model:
+      typeof v.model === "string" && v.model.trim()
+        ? v.model
+        : DEFAULT_LIVE_API_SETTINGS.model,
+    voice:
+      typeof v.voice === "string" && v.voice.trim()
+        ? v.voice
+        : DEFAULT_LIVE_API_SETTINGS.voice,
+    key: typeof v.key === "string" ? v.key : "",
+  };
+}
+
+/** Read the pre-split shared "api" shape (live fields used to live there). */
+function legacyLiveFields(value: unknown): {
+  provider: ProviderKind;
+  url: string;
+  liveModel: string;
+  liveVoice: string;
+} {
+  const v = (value ?? {}) as Record<string, unknown>;
+  const pick = (raw: unknown, fallback: string): string =>
+    typeof raw === "string" && raw.trim() ? raw : fallback;
+  return {
+    provider: (v.provider ?? DEFAULT_API_SETTINGS.provider) as ProviderKind,
+    url: pick(v.url, DEFAULT_API_SETTINGS.url),
+    liveModel: pick(v.liveModel, DEFAULT_LIVE_API_SETTINGS.model),
+    liveVoice: pick(v.liveVoice, DEFAULT_LIVE_API_SETTINGS.voice),
   };
 }
 
@@ -169,6 +238,11 @@ function normalizePersona(value: unknown): PersonaSettings {
  *  strips the key before writing localStorage). */
 function persistedApi(api: ApiSettings): Omit<ApiSettings, "key"> {
   const { key: _key, ...rest } = api;
+  return rest;
+}
+
+function persistedLiveApi(live: LiveApiSettings): Omit<LiveApiSettings, "key"> {
+  const { key: _key, ...rest } = live;
   return rest;
 }
 
@@ -210,6 +284,28 @@ async function persistApiKey(key: string): Promise<void> {
   void tauriInvoke("secret_set", { value: key }).catch(() => {});
 }
 
+/** The Live key is fully separate: no legacy account to migrate from or
+ *  mirror into (migration seeds it once from the chat key in init). */
+async function loadLiveApiKey(): Promise<string> {
+  const ctx = ctxRef;
+  if (!ctx) return "";
+  return (await ctx.secrets.get(LIVE_API_KEY_NAME).catch(() => null)) ?? "";
+}
+
+async function persistLiveApiKey(key: string): Promise<void> {
+  const ctx = ctxRef;
+  if (!ctx) return;
+  try {
+    await ctx.secrets.set(LIVE_API_KEY_NAME, key);
+  } catch (e) {
+    ctx.log.warn(
+      `live api keychain write failed — the key still works this session but won't survive a restart: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    );
+  }
+}
+
 /** Idempotent. Must run before the panel/sections touch the store. */
 export function initChatSettings(ctx: PluginContext): void {
   if (ctxRef) return;
@@ -219,6 +315,11 @@ export function initChatSettings(ctx: PluginContext): void {
   // payloads, key in-band).
   ctx.events.on("api-settings-changed", (payload) => {
     apiSnapshot = normalizeApi(payload);
+    loaded = true;
+    notify();
+  });
+  ctx.events.on("live-api-settings-changed", (payload) => {
+    liveApiSnapshot = normalizeLiveApi(payload);
     loaded = true;
     notify();
   });
@@ -295,6 +396,30 @@ export function initChatSettings(ctx: PluginContext): void {
       // An in-band event may have delivered settings while we loaded; only
       // fill the key in when the snapshot has none yet.
       if (!apiSnapshot.key) apiSnapshot = { ...normalizeApi(storedApi), key };
+
+      // One-time Live split: Live used to share the chat URL/key. Seed its
+      // own store from the old shape only when the old provider was Gemini
+      // (Live is Gemini-only), so other providers keep the Gemini defaults.
+      let storedLive = await ctx.storage.get<unknown>(LIVE_API_STORE_KEY);
+      if (storedLive == null) {
+        const legacy = legacyLiveFields(storedApi);
+        const fromChat = legacy.provider === "gemini";
+        const live = normalizeLiveApi({
+          url: fromChat ? legacy.url : DEFAULT_LIVE_API_SETTINGS.url,
+          key: fromChat ? key : "",
+          model: legacy.liveModel,
+          voice: legacy.liveVoice,
+        });
+        storedLive = persistedLiveApi(live);
+        await ctx.storage.set(LIVE_API_STORE_KEY, storedLive);
+        if (live.key) await persistLiveApiKey(live.key);
+      }
+      const liveKey = await loadLiveApiKey();
+      // Same in-band guard as the chat settings above.
+      if (!liveApiSnapshot.key) {
+        liveApiSnapshot = { ...normalizeLiveApi(storedLive), key: liveKey };
+      }
+
       loaded = true;
       personaSnapshot = normalizePersona(storedPersona);
       notify();
@@ -316,6 +441,10 @@ export function subscribeChatSettings(listener: Listener): () => void {
 /** Stable snapshot references (useSyncExternalStore-friendly). */
 export function getApiSettings(): ApiSettings {
   return apiSnapshot;
+}
+
+export function getLiveApiSettings(): LiveApiSettings {
+  return liveApiSnapshot;
 }
 
 export function getPersonaSettings(): PersonaSettings {
@@ -340,6 +469,23 @@ export function saveApiSettings(next: ApiSettings): void {
   if (keyChanged) void persistApiKey(apiSnapshot.key);
   // Full payload, key in-band (host settings-changed parity).
   ctx?.events.emit("api-settings-changed", apiSnapshot);
+  notify();
+}
+
+/** Persist the Live API settings: plugin storage (key stripped) + keychain
+ *  (namespaced "live-api" secret) + cross-window event. Deliberately no
+ *  legacy localStorage mirror: the old single-URL shape cannot represent the
+ *  split. */
+export function saveLiveApiSettings(next: LiveApiSettings): void {
+  const keyChanged = next.key !== liveApiSnapshot.key;
+  liveApiSnapshot = normalizeLiveApi(next);
+  loaded = true;
+  const ctx = ctxRef;
+  void ctx?.storage
+    .set(LIVE_API_STORE_KEY, persistedLiveApi(liveApiSnapshot))
+    .catch(() => {});
+  if (keyChanged) void persistLiveApiKey(liveApiSnapshot.key);
+  ctx?.events.emit("live-api-settings-changed", liveApiSnapshot);
   notify();
 }
 

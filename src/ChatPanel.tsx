@@ -118,6 +118,7 @@ import {
 } from "./net/attachments";
 import {
   getApiSettings,
+  getLiveApiSettings,
   getPersonaSettings,
   subscribeChatSettings,
 } from "./settings";
@@ -265,6 +266,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   injectStyles();
 
   const api = useSyncExternalStore(subscribeChatSettings, getApiSettings);
+  const liveApi = useSyncExternalStore(
+    subscribeChatSettings,
+    getLiveApiSettings,
+  );
   const persona = useSyncExternalStore(
     subscribeChatSettings,
     getPersonaSettings,
@@ -879,18 +884,14 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     // storage ("liveDebug") for post-mortem inspection.
     liveDebugRef.current = [];
     const dbg = liveDebug;
-    dbg(`invoke provider=${api.provider} model=${api.liveModel} hasKey=${!!api.key}`);
+    dbg(`invoke provider=gemini model=${liveApi.model} hasKey=${!!liveApi.key}`);
     if (liveActiveRef.current) {
       dbg("already active -> stopping");
       stopLive();
       return;
     }
-    if (api.provider !== "gemini") {
-      setErr("Live conversation requires the Google Gemini provider");
-      return;
-    }
-    if (!api.key) {
-      setErr("Set a Gemini API key first");
+    if (!liveApi.key) {
+      setErr("Set a Gemini Live API key first");
       return;
     }
     // Prefer the webview mic: getUserMedia can enable the browser's echo
@@ -1033,9 +1034,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
 
     const session = new LiveSession(
       {
-        url: liveWsUrl(api.url, api.key),
-        model: api.liveModel,
-        voice: api.liveVoice,
+        url: liveWsUrl(liveApi.url, liveApi.key),
+        model: liveApi.model,
+        voice: liveApi.voice,
         systemInstruction,
         tools,
       },
@@ -1306,6 +1307,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     }
   }, [
     api,
+    liveApi,
     persona,
     ctx,
     disarm,
@@ -2021,9 +2023,10 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
   // removing) the stt plugin unregisters its provider, so stop an active
   // session cleanly instead of leaving the mic running with its button gone.
   const sttAvailable = !!ctx.services.stt();
-  // Live needs the Gemini provider (+ a key, checked at start); the mic is
-  // the webview's echo-cancelled capture when available.
-  const liveAvailable = api.provider === "gemini";
+  // Live has its own API settings now (endpoint/key checked at start), so
+  // the button no longer depends on the chat provider; the mic is the
+  // webview's echo-cancelled capture when available.
+  const liveAvailable = true;
   useEffect(() => {
     if (sttAvailable || !micActive) return;
     micUserOffRef.current = true;
