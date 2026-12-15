@@ -30,7 +30,7 @@ import { initChatBoxMenu } from "./chat-box-menu";
 import { ApiSettingsSection } from "./ApiSettingsSection";
 import { PersonaSettingsSection } from "./PersonaSettingsSection";
 import { ChatPanel } from "./ChatPanel";
-import { ShortcutsMenuOverlay } from "./ShortcutsMenu";
+import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
 
 export default definePlugin((ctx: PluginContext) => {
   ctx.log.info("activating chat plugin");
@@ -48,15 +48,6 @@ export default definePlugin((ctx: PluginContext) => {
   // Chat box show/hide as a context-menu item on the avatar window (the old
   // General-tab section is gone — right-click the companion to toggle).
   initChatBoxMenu(ctx);
-
-  // Headless main-window overlay for the right-click "Keyboard shortcuts…"
-  // list. It lives outside the hideable chat panel wrapper so it opens even
-  // when the chat box is hidden.
-  ctx.main.registerWidget({
-    slot: "main.overlay",
-    order: 60,
-    component: ShortcutsMenuOverlay,
-  });
 
   // Settings: the Connection TAB is registered here (the AI backend is its
   // primary card); the stt/tts cloud endpoint sections render on it keyed
@@ -87,6 +78,29 @@ export default definePlugin((ctx: PluginContext) => {
     order: 100,
     component: function ApiSectionViaCtx() {
       return <ApiSettingsSection ctx={ctx} />;
+    },
+  });
+
+  // Centralized editable hotkey list: Live conversation + microphone. The Live
+  // row writes chat settings; the mic row writes the shared ui-prefs blob that
+  // the stt plugin's shortcut controller already listens to.
+  ctx.settings.registerTab({
+    id: "shortcuts",
+    label: "Shortcuts",
+    group: "Companion",
+    order: 14,
+    desc: "Customize global keyboard shortcuts.",
+    icon: ({ className }: { className?: string }) => (
+      <svg className={className} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" /></svg>
+    ),
+  });
+  ctx.settings.registerSection({
+    id: "shortcuts.list",
+    tabId: "shortcuts",
+    slot: "top",
+    order: 100,
+    component: function ShortcutsSectionViaCtx() {
+      return <ShortcutsSettingsSection ctx={ctx} />;
     },
   });
 
