@@ -34,6 +34,8 @@ vi.mock("./tauri", () => ({
   tauriInvoke: async () => undefined,
   tauriEmit: async () => {},
   tauriListen: async () => () => {},
+  globalShortcutRegister: async () => {},
+  globalShortcutUnregister: async () => {},
 }));
 vi.mock("./net/ws", () => ({
   RouterClient: class {

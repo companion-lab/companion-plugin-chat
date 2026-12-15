@@ -74,6 +74,8 @@ vi.mock("./tauri", () => ({
     m.listeners.set(name, a);
     return () => a.delete(fn);
   },
+  globalShortcutRegister: async () => {},
+  globalShortcutUnregister: async () => {},
 }));
 import { ChatPanel } from "./ChatPanel";
 import { execAskUser } from "./net/ask-user";

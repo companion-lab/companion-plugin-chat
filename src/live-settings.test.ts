@@ -20,19 +20,31 @@ describe("normalizeLiveApi", () => {
     expect(n.voice).toBe(DEFAULT_LIVE_API_SETTINGS.voice);
   });
 
-  it("keeps a configured model, voice and key", () => {
+  it("keeps a configured model, voice, shortcut and key", () => {
     expect(
       normalizeLiveApi({
         url: "https://example.test",
         key: "k",
         model: "gemini-live-x",
         voice: "Puck",
+        liveShortcut: "Alt+L",
       }),
     ).toEqual({
       url: "https://example.test",
       key: "k",
       model: "gemini-live-x",
       voice: "Puck",
+      liveShortcut: "Alt+L",
     });
+  });
+
+  it("normalizes shortcut casing/order, defaults invalid values, and preserves empty disable", () => {
+    expect(normalizeLiveApi({ liveShortcut: "shift+ctrl+l" }).liveShortcut).toBe(
+      "Ctrl+Shift+L",
+    );
+    expect(normalizeLiveApi({ liveShortcut: "" }).liveShortcut).toBe("");
+    expect(normalizeLiveApi({ liveShortcut: 42 }).liveShortcut).toBe(
+      DEFAULT_LIVE_API_SETTINGS.liveShortcut,
+    );
   });
 });

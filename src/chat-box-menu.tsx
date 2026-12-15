@@ -24,6 +24,7 @@
 
 import type { ContextMenuItemContribution, PluginContext } from "@companion-lab/plugin";
 import { tauriEmit, tauriListen } from "./tauri";
+import { openShortcutsMenu } from "./shortcuts-menu";
 
 // Host ui-prefs store (app/src/ui-prefs.ts, localStorage "companion:ui").
 // Defaults mirrored here so a fresh blob still carries the micShortcut the
@@ -91,6 +92,18 @@ export function initChatBoxMenu(ctx: PluginContext): void {
     },
   };
   ctx.main.registerContextMenuItem(item);
+
+  ctx.main.registerContextMenuItem({
+    id: "chat.shortcuts-menu",
+    label: "Keyboard shortcuts…",
+    icon: (
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="2" y="6" width="20" height="12" rx="2" />
+        <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
+      </svg>
+    ),
+    onSelect: () => openShortcutsMenu(),
+  });
 
   // Live sync when another window saves the blob (payload is the full blob).
   // No Tauri IPC (plain-web dev) → the item label still tracks local toggles.

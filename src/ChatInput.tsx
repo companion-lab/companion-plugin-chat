@@ -23,6 +23,8 @@ type Props = {
   /** A Live session is running; the button stops it instead of starting. */
   liveActive?: boolean;
   onToggleLive?: () => void;
+  /** Global keyboard shortcut shown in the Live button tooltip. */
+  liveShortcut?: string;
   /** Screen sharing is available (a Live session is running). */
   screenAvailable?: boolean;
   /** Screen frames are currently being sent to the Live session. */
@@ -99,6 +101,7 @@ export function ChatInput({
   liveAvailable = false,
   liveActive = false,
   onToggleLive,
+  liveShortcut,
   screenAvailable = false,
   screenActive = false,
   onToggleScreen,
@@ -193,7 +196,12 @@ export function ChatInput({
             onClick={onToggleLive}
             aria-label={liveActive ? "Stop live conversation" : "Start live conversation"}
             aria-pressed={liveActive}
-            title={liveActive ? "Stop live conversation" : "Live conversation"}
+            aria-keyshortcuts={liveShortcut}
+            title={
+              liveActive
+                ? `Stop live conversation${liveShortcut ? ` (${liveShortcut})` : ""}`
+                : `Start live conversation${liveShortcut ? ` (${liveShortcut})` : ""}`
+            }
           >
             <LiveIcon />
           </button>

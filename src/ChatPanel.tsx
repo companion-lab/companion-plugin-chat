@@ -61,7 +61,15 @@ import {
   applyCompact,
   COMPACT_TIMEOUT_MS,
 } from "./net/compact";
-import { tauriListen, tauriEmit, tauriInvoke } from "./tauri";
+import {
+  tauriListen,
+  tauriEmit,
+  tauriInvoke,
+  globalShortcutRegister,
+  globalShortcutUnregister,
+  type ShortcutEvent,
+} from "./tauri";
+import { DEFAULT_LIVE_SHORTCUT, normalizeShortcut, shortcutFromEvent } from "./shortcuts";
 import { normalizeWakeWord, extractWakeCommand } from "./wakeword";
 import { MessageBubble } from "./MessageBubble";
 import { ChatInput } from "./ChatInput";
@@ -156,6 +164,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 // model's own voice back to the server (which would answer itself with a
 // second voice). Tuned from traces where the echo measured ~0.016 RMS.
 const LIVE_PLAYBACK_HOLDOFF_MS = 1200;
+
+// A local echo-gate barge-in is provisional until the server confirms the
+// interrupt. If the server sends no `interrupted` within this window, the
+// trigger was the model's own speaker echo: restore turn audio/state instead
+// of leaving TTS muted and the tool task overridden.
+const BARGE_CONFIRM_MS = 700;
+
+// Global-shortcut delivery and the focused-window keydown fallback can both
+// arrive for one physical press; collapse the duplicate like the mic path.
+const LIVE_SHORTCUT_DEDUPE_MS = 300;
 
 // How long the question card waits for an answer before dismissing itself;
 // the tool loop then receives a "no answer" result. Must stay shorter than
@@ -1026,6 +1044,13 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
     const echoGate = new EchoGate();
     let modelAudioMuted = false;
     let lastModelAudioAt = 0;
+    let provisionalUnmuteTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearProvisionalUnmute = () => {
+      if (provisionalUnmuteTimer !== null) {
+        clearTimeout(provisionalUnmuteTimer);
+        provisionalUnmuteTimer = null;
+      }
+    };
     // Loudest mic RMS observed while the model was speaking (tuning aid).
     let maxPlayingRms = 0;
     // Some input devices deliver levels beyond [-1, 1]; PCM16 would hard-clip
@@ -1131,19 +1156,30 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
                     echoGate.startBurst();
                     const decision = echoGate.push({ rms, aec: micEchoCancelled });
                     if (decision === "barge-in") {
-                      // The user is talking over the model: stop playback,
-                      // mute the rest of this turn locally, and forward the
-                      // onset. The server's VAD only interrupts when it
-                      // actually hears the user; without audio it keeps
-                      // generating, and the speakers feed that straight back
-                      // into the mic.
+                      // Provisional barge-in. The local gate can trip on the
+                      // model's own speaker echo, so stop playback immediately
+                      // to cut the feedback loop and forward the onset so a
+                      // real user interrupt reaches the server. Mute the rest
+                      // of this turn's audio while the server decides, but do
+                      // NOT wipe the transcript / reset the turn here: the
+                      // authoritative server `interrupted` event (onInterrupt)
+                      // commits the full teardown. If it never comes, the
+                      // auto-restore timer below un-mutes and the still-active
+                      // turn resumes, instead of TTS being cut off and the
+                      // running tool task being permanently overridden by a
+                      // false self-interruption.
                       player?.stop();
                       modelAudioMuted = true;
-                      liveOutRef.current = "";
-                      setStreaming("");
                       setLiveState("listening");
-                      dbg(`barge-in rms=${rms.toFixed(3)}`);
+                      dbg(`barge-in (provisional) rms=${rms.toFixed(3)}`);
                       session.sendAudio(scaled, rate);
+                      clearProvisionalUnmute();
+                      provisionalUnmuteTimer = setTimeout(() => {
+                        provisionalUnmuteTimer = null;
+                        if (!liveActiveRef.current) return;
+                        modelAudioMuted = false;
+                        dbg("barge-in not confirmed by server; restoring turn audio");
+                      }, BARGE_CONFIRM_MS);
                     } else {
                       echoDropped++;
                       if (echoDropped === 1 || echoDropped % 50 === 0) {
@@ -1184,7 +1220,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         },
         onInterrupt: () => {
           dbg("interrupted");
-          // The server confirmed the barge-in: resume normal gating.
+          // Server-confirmed barge-in: cancel the provisional auto-restore and
+          // commit the full turn teardown.
+          clearProvisionalUnmute();
           modelAudioMuted = false;
           player.stop();
           liveOutRef.current = "";
@@ -1194,6 +1232,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
           if (kinds.length) tagStream = new StructuredStream(kinds);
         },
         onTurnComplete: () => {
+          // The turn ended normally (or after a confirmed interrupt): no
+          // provisional restore is pending.
+          clearProvisionalUnmute();
           modelAudioMuted = false;
           dbg(`turnComplete in=${liveInRef.current.length} out=${liveOutRef.current.length} maxPlayingRms=${maxPlayingRms.toFixed(3)}`);
           maxPlayingRms = 0;
@@ -2039,6 +2080,9 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
 
   const toggleMicRef = useRef(toggleMic);
   toggleMicRef.current = toggleMic;
+  const toggleLiveRef = useRef(toggleLive);
+  toggleLiveRef.current = toggleLive;
+  const lastLiveShortcutRef = useRef(0);
   // Host-global mic shortcut: the stt plugin's MicShortcutController owns the
   // OS registration and emits "mic-toggle" per press. With this panel
   // unmounted (chat plugin disabled) the controller runs a standalone capture
@@ -2056,6 +2100,60 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
       off?.();
     };
   }, []);
+
+  // Live conversation hotkey. The panel stays mounted while the chat box is
+  // hidden (the host only sets display:none), so the OS shortcut keeps
+  // working; unmount/teardown or a settings change releases/re-registers it.
+  // A focused-window keydown fallback covers a failed global registration, and
+  // the timestamp dedupes the two deliveries when both fire for one press.
+  useEffect(() => {
+    const shortcut = normalizeShortcut(liveApi.liveShortcut ?? DEFAULT_LIVE_SHORTCUT);
+    if (!shortcut) return;
+
+    let cancelled = false;
+    let registered = false;
+
+    const press = () => {
+      const now = Date.now();
+      if (now - lastLiveShortcutRef.current < LIVE_SHORTCUT_DEDUPE_MS) return;
+      lastLiveShortcutRef.current = now;
+      toggleLiveRef.current();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (shortcutFromEvent(e) !== shortcut) return;
+      e.preventDefault();
+      press();
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+
+    globalShortcutRegister(shortcut, (event: ShortcutEvent) => {
+      if (event.state === "Pressed") press();
+    })
+      .then(() => {
+        if (cancelled) {
+          void globalShortcutUnregister(shortcut).catch(() => {});
+        } else {
+          registered = true;
+        }
+      })
+      .catch((e) => {
+        ctx.log.warn(
+          `live shortcut registration failed: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (registered) {
+        registered = false;
+        void globalShortcutUnregister(shortcut).catch(() => {});
+      }
+    };
+  }, [ctx, liveApi.liveShortcut]);
 
   // Announce panel presence for the mic shortcut handoff: the stt plugin's
   // MicShortcutOverlay reads this flag synchronously on every shortcut press
@@ -2449,6 +2547,7 @@ export function ChatPanel({ ctx }: { ctx: PluginContext }) {
         liveAvailable={liveAvailable}
         liveActive={liveActive}
         onToggleLive={toggleLive}
+        liveShortcut={liveApi.liveShortcut ?? DEFAULT_LIVE_SHORTCUT}
         screenAvailable={liveActive}
         screenActive={screenOn}
         onToggleScreen={toggleScreen}

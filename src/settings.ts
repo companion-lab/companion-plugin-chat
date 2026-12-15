@@ -30,6 +30,7 @@
 import type { PluginContext } from "@companion-lab/plugin";
 import type { ProviderKind } from "./net/providers";
 import { tauriInvoke, tauriListen } from "./tauri";
+import { DEFAULT_LIVE_SHORTCUT, normalizeShortcut } from "./shortcuts";
 
 // ─── Shapes (host: ApiSettingsSection.tsx / events.ts PersonaSettings) ───
 
@@ -57,6 +58,8 @@ export type LiveApiSettings = {
   model: string;
   /** Prebuilt Live voice name (Aoede, Puck, Kore, …). */
   voice: string;
+  /** Global hotkey that starts/stops a Live session; empty string disables it. */
+  liveShortcut: string;
 };
 
 export type PersonaSettings = {
@@ -83,6 +86,7 @@ export const DEFAULT_LIVE_API_SETTINGS: LiveApiSettings = {
   // them.
   model: "gemini-4-live",
   voice: "Aoede",
+  liveShortcut: DEFAULT_LIVE_SHORTCUT,
 };
 
 export const DEFAULT_PERSONA_SETTINGS: PersonaSettings = {
@@ -196,6 +200,11 @@ export function normalizeLiveApi(value: unknown): LiveApiSettings {
       typeof v.voice === "string" && v.voice.trim()
         ? v.voice
         : DEFAULT_LIVE_API_SETTINGS.voice,
+    // An explicit empty string is valid: it disables the global hotkey.
+    liveShortcut:
+      typeof v.liveShortcut === "string"
+        ? normalizeShortcut(v.liveShortcut)
+        : DEFAULT_LIVE_SHORTCUT,
     key: typeof v.key === "string" ? v.key : "",
   };
 }

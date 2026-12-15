@@ -14,6 +14,9 @@
 // - host-global commands the chat flow needs (plugin_list_tools /
 //   plugin_call for backend tools, get_performance_config /
 //   moonshine_stt_unload for the idle unload),
+// - OS global-shortcut registration for the Live conversation hotkey
+//   (plugin:global-shortcut|*; the desktop capability and web bridge both
+//   allow it, mirroring the stt plugin's mic shortcut),
 // - the vendored HTTP fetch (see ./fetch.ts).
 // Everything else goes through ctx.*.
 
@@ -82,4 +85,38 @@ export function tauriEmit(event: string, payload?: unknown): Promise<void> {
   return t
     .invoke("plugin:event|emit", { event, payload: payload ?? null })
     .then(() => undefined);
+}
+
+/** Shape of a global-shortcut press event (Rust `ShortcutJsEvent`). */
+export type ShortcutEvent = { shortcut: string; id: number; state: string };
+
+/**
+ * Register an OS-global shortcut and deliver press events to `onEvent`.
+ * Mirrors @tauri-apps/plugin-global-shortcut's JS guest: the handler rides an
+ * IPC channel serialized as `__CHANNEL__:<callbackId>` where the callback
+ * receives `{ index, message }` envelopes.
+ */
+export function globalShortcutRegister(
+  shortcut: string,
+  onEvent: (event: ShortcutEvent) => void,
+): Promise<void> {
+  const t = internals();
+  if (!t || typeof t.invoke !== "function" || typeof t.transformCallback !== "function") {
+    return Promise.reject(new Error("Tauri IPC unavailable (not running inside companion)"));
+  }
+  const callbackId = t.transformCallback((raw: unknown) => {
+    const message = (raw as { message?: ShortcutEvent } | null)?.message;
+    if (message) onEvent(message);
+  });
+  return t
+    .invoke("plugin:global-shortcut|register", {
+      shortcuts: [shortcut],
+      handler: `__CHANNEL__:${callbackId}`,
+    })
+    .then(() => undefined);
+}
+
+/** Unregister a previously registered OS-global shortcut. */
+export function globalShortcutUnregister(shortcut: string): Promise<void> {
+  return tauriInvoke<void>("plugin:global-shortcut|unregister", { shortcuts: [shortcut] });
 }

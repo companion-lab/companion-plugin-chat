@@ -30,6 +30,7 @@ import { initChatBoxMenu } from "./chat-box-menu";
 import { ApiSettingsSection } from "./ApiSettingsSection";
 import { PersonaSettingsSection } from "./PersonaSettingsSection";
 import { ChatPanel } from "./ChatPanel";
+import { ShortcutsMenuOverlay } from "./ShortcutsMenu";
 
 export default definePlugin((ctx: PluginContext) => {
   ctx.log.info("activating chat plugin");
@@ -47,6 +48,15 @@ export default definePlugin((ctx: PluginContext) => {
   // Chat box show/hide as a context-menu item on the avatar window (the old
   // General-tab section is gone — right-click the companion to toggle).
   initChatBoxMenu(ctx);
+
+  // Headless main-window overlay for the right-click "Keyboard shortcuts…"
+  // list. It lives outside the hideable chat panel wrapper so it opens even
+  // when the chat box is hidden.
+  ctx.main.registerWidget({
+    slot: "main.overlay",
+    order: 60,
+    component: ShortcutsMenuOverlay,
+  });
 
   // Settings: the Connection TAB is registered here (the AI backend is its
   // primary card); the stt/tts cloud endpoint sections render on it keyed

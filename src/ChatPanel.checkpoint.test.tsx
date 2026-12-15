@@ -44,6 +44,8 @@ vi.mock("./tauri", () => ({
   tauriInvoke: m.ipc,
   tauriEmit: async () => {},
   tauriListen: async () => () => {},
+  globalShortcutRegister: async () => {},
+  globalShortcutUnregister: async () => {},
 }));
 vi.mock("./net/tools", async (original) => ({
   ...(await original<any>()),
